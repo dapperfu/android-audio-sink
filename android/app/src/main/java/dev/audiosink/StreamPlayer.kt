@@ -1,10 +1,8 @@
 package dev.audiosink
 
-import android.media.AudioAttributes
-import android.media.AudioFormat
-import android.media.AudioTrack
 import android.os.Process
 import android.os.SystemClock
+import android.util.Log
 import java.io.BufferedInputStream
 import java.io.DataInputStream
 import java.io.EOFException
@@ -12,12 +10,9 @@ import java.io.IOException
 import java.net.ConnectException
 import java.net.InetSocketAddress
 import java.net.NoRouteToHostException
-import java.net.ProtocolException
 import java.net.Socket
 import java.net.SocketTimeoutException
 import java.net.UnknownHostException
-import java.nio.ByteBuffer
-import java.nio.ByteOrder
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
@@ -32,9 +27,11 @@ import kotlin.random.Random
  * failed try (2 s, 4 s, 8 s, …) up to a limit, so waiting for hours costs one
  * connection attempt per limit and doesn't flood the network.
  *
- * Wire format (see server/src/net.rs): a 16-byte little-endian header
- * ("AASK", version, channels, sample rate, bits per sample, reserved),
- * then raw interleaved signed 16-bit PCM.
+ * On each connection it tells the server which codecs this phone can decode
+ * (see [Protocol]) and the server picks the best of them: Opus, then MP3,
+ * FLAC and PCM. If a decoder fails, the player reconnects at once without
+ * it, trying the codec's next decoder (hardware ones come first) and, once
+ * none is left, leaving the codec out so the server falls back to its next.
  */
 class StreamPlayer(
     private val host: String,
@@ -46,7 +43,8 @@ class StreamPlayer(
         /** Try number [attempt], counting from the last successful connection. */
         data class Connecting(val attempt: Int) : State
 
-        data class Playing(val rate: Int, val channels: Int) : State
+        /** [codec] describes the stream for the user, for example "Opus 128 kbit/s, hardware decoder". */
+        data class Playing(val rate: Int, val channels: Int, val codec: String) : State
 
         /**
          * [failures] tries in a row have failed, the last because of [reason].
@@ -61,6 +59,15 @@ class StreamPlayer(
 
     /** Failed tries since the last successful connection. Player thread only. */
     private var failures = 0
+
+    /** The codecs this phone can decode, looked up on the first connection. Player thread only. */
+    private val supported by lazy { CodecSupport.probe() }
+
+    /**
+     * Decoders that failed, by name. Later connections skip them, and leave a
+     * codec out of the hello once none of its decoders is left. Player thread only.
+     */
+    private val failedDecoders = mutableSetOf<String>()
 
     // Guards the two fields below; signalled to cut a wait short.
     private val lock = ReentrantLock()
@@ -103,6 +110,12 @@ class StreamPlayer(
             val reason = try {
                 playOneConnection()
                 continue // Only returns once stopped.
+            } catch (e: DecoderFailedException) {
+                Log.w(TAG, "${e.message}; reconnecting without ${e.decoders}", e)
+                // Reconnect at once with the next decoder or codec. Each
+                // decoder can fail only once, so this ends.
+                if (failedDecoders.addAll(e.decoders)) continue
+                e.message.orEmpty()
             } catch (e: Exception) {
                 describe(e)
             }
@@ -143,6 +156,7 @@ class StreamPlayer(
         is SocketTimeoutException -> if (socket?.isConnected == true) "the server stopped sending audio" else "no answer"
         is UnknownHostException -> "unknown host name"
         is EOFException -> "the server closed the connection"
+        is ServerRefusedException -> "the server refused: ${e.message}"
         else -> e.message ?: e.javaClass.simpleName
     }
 
@@ -156,97 +170,34 @@ class StreamPlayer(
             // The server sends audio continuously, silence included, so a
             // quiet socket means the connection is gone.
             s.soTimeout = READ_TIMEOUT_MS
+            val usable = supported.mapNotNull { it.without(failedDecoders) }
+            s.getOutputStream().write(Protocol.hello(usable.map { Protocol.Offer(it.codec, it.hardware) }))
             val input = DataInputStream(BufferedInputStream(s.getInputStream(), SOCKET_BUFFER_BYTES))
-            val format = readHeader(input)
-            failures = 0
-            report(State.Playing(format.rate, format.channels))
-            play(input, format)
-        }
-    }
-
-    private class StreamFormat(val rate: Int, val channels: Int) {
-        val frameBytes = channels * 2
-
-        fun bytesFor(ms: Int): Int = (rate.toLong() * ms / 1000).toInt() * frameBytes
-    }
-
-    private fun readHeader(input: DataInputStream): StreamFormat {
-        val bytes = ByteArray(HEADER_BYTES)
-        input.readFully(bytes)
-        val header = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
-        val magic = ByteArray(MAGIC.size).also { header.get(it) }
-        if (!magic.contentEquals(MAGIC)) throw ProtocolException("not an Android Audio Sink server")
-        val version = header.short.toInt() and 0xFFFF
-        val channels = header.short.toInt() and 0xFFFF
-        val rate = header.int
-        val bits = header.short.toInt() and 0xFFFF
-        if (version != PROTOCOL_VERSION) throw ProtocolException("unsupported protocol version $version")
-        if (bits != 16 || channels !in 1..2 || rate !in 8_000..192_000) {
-            throw ProtocolException("unsupported audio format: $rate Hz, $channels ch, $bits bit")
-        }
-        return StreamFormat(rate, channels)
-    }
-
-    private fun play(input: DataInputStream, format: StreamFormat) {
-        val channelMask = if (format.channels == 1) AudioFormat.CHANNEL_OUT_MONO else AudioFormat.CHANNEL_OUT_STEREO
-        val minBuffer = AudioTrack.getMinBufferSize(format.rate, channelMask, AudioFormat.ENCODING_PCM_16BIT)
-        if (minBuffer <= 0) throw IOException("this phone cannot play ${format.rate} Hz audio")
-
-        val track = AudioTrack.Builder()
-            .setAudioAttributes(
-                AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_MEDIA)
-                    .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
-                    .build(),
-            )
-            .setAudioFormat(
-                AudioFormat.Builder()
-                    .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                    .setSampleRate(format.rate)
-                    .setChannelMask(channelMask)
-                    .build(),
-            )
-            .setBufferSizeInBytes(maxOf(minBuffer * 2, format.bytesFor(TRACK_BUFFER_MS)))
-            .setTransferMode(AudioTrack.MODE_STREAM)
-            .build()
-
-        val block = ByteArray(format.bytesFor(BLOCK_MS))
-        val maxBacklog = format.bytesFor(MAX_BACKLOG_MS)
-        val keptBacklog = format.bytesFor(KEPT_BACKLOG_MS)
-        try {
-            track.play()
-            while (!stopped) {
-                // Audio piles up in the socket after a Wi-Fi stall, and slowly
-                // when the phone's clock runs behind the PC's. Skip ahead so
-                // playback stays close to real time.
-                val backlog = input.available()
-                if (backlog > maxBacklog) {
-                    skipFully(input, (backlog - keptBacklog) / format.frameBytes * format.frameBytes)
-                }
-                input.readFully(block)
-                var offset = 0
-                while (offset < block.size) {
-                    val written = track.write(block, offset, block.size - offset)
-                    if (written < 0) throw IOException("audio output error $written")
-                    offset += written
-                }
+            val header = Protocol.readHeader(input)
+            AudioDecoder.open(header, usable.firstOrNull { it.codec == header.codec }).use { decoder ->
+                failures = 0
+                val codec = listOfNotNull(header.describe(), decoder.description).joinToString(", ")
+                report(State.Playing(header.rate, header.channels, codec))
+                play(PacketReader.forStream(input, header), header, decoder)
             }
-        } finally {
-            runCatching { track.pause() }
-            runCatching { track.flush() }
-            track.release()
         }
     }
 
-    private fun skipFully(input: DataInputStream, count: Int) {
-        var remaining = count.toLong()
-        while (remaining > 0) {
-            val skipped = input.skip(remaining)
-            if (skipped > 0) {
-                remaining -= skipped
-            } else {
-                if (input.read() < 0) throw EOFException()
-                remaining--
+    private fun play(packets: PacketReader, header: StreamHeader, decoder: AudioDecoder) {
+        val maxBacklog = header.packetsFor(MAX_BACKLOG_MS)
+        val keptBacklog = header.packetsFor(KEPT_BACKLOG_MS)
+        val pending = ArrayDeque<ByteArray>()
+        AudioOutput().use { output ->
+            while (!stopped) {
+                if (pending.isEmpty()) pending.addLast(packets.read())
+                // Audio piles up after a Wi-Fi stall, and slowly when the
+                // phone's clock runs behind the PC's. Every packet decodes on
+                // its own, so drop the oldest to stay close to real time.
+                while (true) pending.addLast(packets.readIfArrived() ?: break)
+                if (pending.size > maxBacklog) {
+                    repeat(pending.size - keptBacklog) { pending.removeFirst() }
+                }
+                decoder.decode(pending.removeFirst(), output)
             }
         }
     }
@@ -264,21 +215,13 @@ class StreamPlayer(
             return minOf(FIRST_RETRY_DELAY_MS shl doublings, maxMs)
         }
 
-        private val MAGIC = "AASK".toByteArray(Charsets.US_ASCII)
-        private const val PROTOCOL_VERSION = 1
-        private const val HEADER_BYTES = 16
+        private const val TAG = "AudioSink"
 
         private const val CONNECT_TIMEOUT_MS = 5_000
         private const val READ_TIMEOUT_MS = 5_000
         private const val SOCKET_BUFFER_BYTES = 64 * 1024
 
-        /** Audio handed to the AudioTrack per write. */
-        private const val BLOCK_MS = 10
-
-        /** Size of the AudioTrack buffer, which absorbs network jitter. */
-        private const val TRACK_BUFFER_MS = 80
-
-        /** When more than this is waiting in the socket, skip ahead... */
+        /** When more than this is waiting to be played, skip ahead... */
         private const val MAX_BACKLOG_MS = 200
 
         /** ...leaving this much. */

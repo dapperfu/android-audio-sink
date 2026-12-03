@@ -286,6 +286,7 @@ class PlayerService : Service() {
                 R.string.status_playing,
                 host,
                 port,
+                state.codec,
                 state.rate,
                 context.getString(if (state.channels == 1) R.string.mono else R.string.stereo),
             )
