@@ -6,7 +6,9 @@ The project has two parts:
 
 - **Linux server** (`server/`, Rust). Runs in a terminal and adds an output
   device called **Android Audio Sink** to the PC, making it the default
-  output. Everything played into it is streamed to connected phones.
+  output. Everything played into it is compressed and streamed to
+  connected phones: Opus at 128 kbit/s instead of 1.5 Mbit/s of raw PCM,
+  falling back to MP3, FLAC or PCM for a phone that can't decode it.
   Ctrl+C removes the device and switches back to the previous output.
 - **Android app** (`android/`, Kotlin). One screen: an IP address field, a
   port field, a Connect button and a Retry section. Playback runs in a
@@ -34,9 +36,9 @@ The project has two parts:
 ### What it's not for
 
 - **Lip-sync-critical use** such as games, music production or video calls
-  where you watch your own lips. About 100 ms of buffering is built in, plus
-  the phone's own output delay, so expect sound to trail the picture
-  slightly.
+  where you watch your own lips. About 120 ms of buffering and encoding is
+  built in, plus the phone's own output delay, so expect sound to trail the
+  picture slightly. See [Buffering and latency](#buffering-and-latency).
 - **Untrusted networks.** The stream has no password and no encryption.
   Anyone on the same network who can reach the port can listen. See
   [Restricting who can listen](#restricting-who-can-listen).
@@ -60,11 +62,16 @@ The server prints the address to use:
 ```
 Android Audio Sink is running.
   Output device: "Android Audio Sink" (now the default output)
-  Audio format:  48000 Hz, 2 channel(s), 16-bit PCM
+  Audio format:  48000 Hz, 2 channel(s)
+  Codecs:        Opus 128 kbit/s, MP3 192 kbit/s, FLAC (lossless), PCM 1536 kbit/s (first one the phone can decode)
   In the Android app, enter one of these addresses and port 4010:
       192.168.1.23     (wlp0s20f3)
 Press Ctrl+C to stop.
 ```
+
+When a phone connects, the server logs the codec it got, and the app shows
+it in its status line, for example *Playing from 192.168.1.23:4010 (Opus
+128 kbit/s, software decoder, 48000 Hz stereo)*.
 
 1. Install `dist/android-audio-sink.apk` on the phone. Use `make install-apk`
    with USB debugging, or copy the file over and open it (allow installs from
@@ -146,8 +153,11 @@ looks it up again on every try.
 Requirements on Linux Mint 22.x / Ubuntu 24.04 (`make deps` installs all of
 them except Rust):
 
-- **Rust** (`cargo`), via [rustup](https://rustup.rs) or apt.
+- **Rust 1.88 or later** (`cargo`), via [rustup](https://rustup.rs).
 - **`libpulse-dev`** and **`pkg-config`** for the server.
+- **`cmake`** and a C compiler (`build-essential`). Cargo builds libopus and
+  LAME from source into the server, so the finished binary needs neither
+  library installed.
 - **A full JDK 17 or 21** (`openjdk-17-jdk-headless`) for the APK. A JRE alone
   is not enough. The Makefile looks in `/usr/lib/jvm` even when the system
   default `java` is a different version, or you can pass `JAVA_HOME=...`.
@@ -169,9 +179,49 @@ them except Rust):
     --block-ms <BLOCK_MS>          Audio captured per network write, in milliseconds [default: 10]
     --max-queue-ms <MAX_QUEUE_MS>  How far a slow client may fall behind before audio is dropped for it [default: 200]
     --no-default                   Leave the current default output alone instead of switching to the new sink
+    --codec <CODEC>                Codecs to stream in, best first. Each phone gets the first one it can decode
+                                   [default: opus,mp3,flac,pcm] [possible values: opus, mp3, flac, pcm]
+    --opus-bitrate <OPUS_BITRATE>  Opus bitrate in kbit/s [default: 128]
+    --mp3-bitrate <MP3_BITRATE>    MP3 bitrate in kbit/s [default: 192]
 ```
 
 Set `RUST_LOG=debug` for more detailed logs.
+
+### Codecs and bandwidth
+
+The phone tells the server which codecs it can decode, and the server uses
+the first one in its `--codec` list that the phone named. With the defaults:
+
+| Order | Codec | Bitrate | Why it's there |
+|---:|---|---|---|
+| 1 | **Opus** | 128 kbit/s | Open and royalty-free, the best quality per bit, low delay. Every Android device must be able to decode it ([Android CDD](https://source.android.com/docs/compatibility/cdd), section 5.1). |
+| 2 | **MP3** | 192 kbit/s, constant | Patent-free since 2017, and decodable on any phone. Used if Opus fails on the phone, or if `--rate` isn't one Opus supports (it needs 8, 12, 16, 24 or 48 kHz). |
+| 3 | **FLAC** | follows the audio | Open and lossless. Music takes roughly half to two thirds of PCM; silence almost nothing. |
+| 4 | **PCM** | 1536 kbit/s | Uncompressed. Also what app versions from before codecs get. |
+
+Some examples:
+
+```bash
+./dist/android-audio-sink --opus-bitrate 96         # less data; still good for music
+./dist/android-audio-sink --codec flac,pcm          # lossless only
+./dist/android-audio-sink --codec opus              # Opus or nothing
+```
+
+A phone that can decode none of the listed codecs is told so and keeps
+retrying; its status reads *the server refused: …*.
+
+**Hardware decoding.** For each codec, the app tries the decoders that
+Android marks as hardware-accelerated first
+(`MediaCodecInfo.isHardwareAccelerated`, Android 10 and later), then the
+software ones, and the status line says which it got. Most phones decode
+audio in software: Google's Opus, MP3 and FLAC decoders are software by
+definition, and few chips list their own. Decoding Opus in software takes a
+small fraction of one CPU core, so this matters little. The DSP "offload"
+playback some phones offer for music players isn't used: it buffers seconds
+of audio to save power, which is too much delay for PC sound.
+
+**Fallback.** If a decoder fails, the app reconnects at once without it,
+moving on to the codec's next decoder, then to the server's next codec.
 
 ### Restricting who can listen
 
@@ -198,7 +248,9 @@ sudo ufw allow from 192.168.1.50 to any port 4010 proto tcp
 | *The server stopped sending audio* | The PC went to sleep, or the Wi-Fi connection dropped. The app keeps trying; see [Waiting for the PC](#waiting-for-the-pc-retry). |
 | *The PC is not on the network* | The laptop is away or asleep, or its IP address changed. The app keeps trying. If the laptop is home and the server is running, check that its address still matches the one in the app. |
 | Phone didn't start playing when the PC came home | Wait for the countdown in the Retry section, or tap **Retry now**. If it still fails, the laptop probably got a new IP address; reserve one for it in the router. |
-| Audio stutters | Weak Wi-Fi signal. Move closer to the router, or use the 5 GHz band. The server log shows `is not keeping up` when it drops audio for a phone. |
+| Audio stutters | Weak Wi-Fi signal. Move closer to the router, or use the 5 GHz band. The server log shows `is not keeping up` when it drops audio for a phone. Opus (the default) needs a tenth of the bandwidth of PCM; check the status line to see which codec the phone got. |
+| *The server refused: the phone can't decode any of the server's codecs* | The server's `--codec` list leaves out everything the phone can play. Add `pcm` to the list, which every phone can play. |
+| An old copy of the app plays, but the server logs *for an app version without codecs* | That app predates codecs and gets 1.5 Mbit/s PCM. Install the new APK. |
 | Server was killed with `kill -9` | Run it again. It removes the leftover device, and on exit it restores the output that was the default before the crash. |
 
 ---
@@ -222,11 +274,13 @@ flowchart LR
     end
     subgraph phone["Android phone"]
         player["StreamPlayer<br/>network thread"]
+        dec["MediaCodec decoder<br/>hardware first"]
         track["AudioTrack"]
         out["Speaker or headphones"]
-        player --> track --> out
+        player --> dec --> track --> out
     end
-    server -->|"TCP :4010<br/>16-byte header + raw PCM"| player
+    player -->|"hello: codecs it can decode"| server
+    server -->|"TCP :4010<br/>header + Opus packets, 128 kbit/s"| player
 ```
 
 1. **The device.** The server asks the sound server to load
@@ -239,16 +293,19 @@ flowchart LR
    `libpulse-simple` as 48 kHz stereo signed 16-bit PCM. It asks the sound
    server to deliver 10 ms at a time (`fragsize`). The monitor keeps
    producing blocks during silence too, so the stream never pauses.
-3. **Network.** Each captured block goes to every connected phone over
-   plain TCP. That is 192 kB/s (≈1.5 Mbit/s) per phone, small enough that
-   compression isn't worth the extra parts.
-4. **Playback.** The app reads the header, creates an `AudioTrack` with the
-   format it describes, and writes 10 ms blocks into it from a thread
-   running at audio priority.
+3. **Encoding.** Each phone says which codecs it can decode, and gets the
+   first of the server's `--codec` list among them; see
+   [Codecs and bandwidth](#codecs-and-bandwidth). The server runs one encoder
+   per codec in use, shared by all the phones on it, and stops it when the
+   last of them leaves. Opus turns the 1536 kbit/s of PCM into 128 kbit/s.
+4. **Network.** The packets go to each phone over plain TCP.
+5. **Playback.** The app opens a `MediaCodec` decoder for the codec, a
+   hardware one if the phone has it, feeds it the packets, and writes what
+   comes out into an `AudioTrack`, from a thread running at audio priority.
 
-Both ends use the sound APIs their platform already provides, with no
-custom audio code: PulseAudio's module and client libraries on Linux, and
-`AudioTrack` on Android.
+Both ends rely on established libraries and platform APIs for the audio
+work: PulseAudio's module and client libraries, libopus, LAME and flacenc on
+Linux; `MediaCodec` and `AudioTrack` on Android.
 
 ### Server lifecycle
 
@@ -268,7 +325,8 @@ sequenceDiagram
     S->>P: open record stream on android_audio_sink.monitor
     loop every 10 ms
         P-->>S: audio block
-        S->>S: queue the block for each client
+        S->>S: encode it once per codec in use
+        S->>S: queue finished packets for each client of that codec
     end
     U->>S: Ctrl+C (or SIGTERM)
     S->>S: close client connections
@@ -303,55 +361,82 @@ The server keeps the sink tied to its own lifetime:
 ```mermaid
 flowchart LR
     cap["Capture loop<br/>main thread"] -->|"10 ms block"| send{"Broadcaster::send<br/>try_send, never blocks"}
-    send -->|"room in queue"| qa["Client A queue<br/>20 blocks = 200 ms"]
-    send -->|"room in queue"| qb["Client B queue"]
-    send -.->|"queue full"| drop(["block dropped for that client"])
-    qa --> wa["writer thread A"] --> sa["TCP socket A<br/>send buffer ~100 ms"]
-    qb --> wb["writer thread B"] --> sb["TCP socket B"]
-    acc["accept thread"] -.->|"send header, add client"| send
+    send --> opus["Opus encoder<br/>20 ms packets"]
+    send --> flac["FLAC encoder<br/>only while a phone uses it"]
+    opus -->|"room in queue"| qa["Client A queue<br/>10 packets = 200 ms"]
+    opus -->|"room in queue"| qb["Client B queue"]
+    flac --> qc["Client C queue"]
+    opus -.->|"queue full"| drop(["packet dropped for that client"])
+    qa --> wa["client thread A"] --> sa["TCP socket A<br/>send buffer ~100 ms"]
+    qb --> wb["client thread B"] --> sb["TCP socket B"]
+    qc --> wc["client thread C"] --> sc["TCP socket C"]
+    acc["accept thread"] -.->|"one thread per connection:<br/>hello, pick codec, header"| send
 ```
 
 - One **capture loop** on the main thread reads a block and hands it to the
   broadcaster. The broadcaster never waits on the network, so one slow
   phone can't stall capture or the other phones.
-- Each phone gets a **bounded queue** (`--max-queue-ms` ÷ `--block-ms` =
-  20 blocks) and its own **writer thread**. If the queue is full, that phone
-  loses the block. The server logs this and does not let a backlog build up.
-- The kernel **send buffer** is limited to ~100 ms of audio, so stale audio
-  doesn't pile up in the kernel during a Wi-Fi stall. `TCP_NODELAY` is on.
-  A socket that stays unwritable for 5 s is closed.
-- A separate **accept thread** sends each new phone the header and adds it
-  to the broadcast list.
+- There is one **encoder per codec in use**. It cuts the audio into packets
+  that each decode on their own, so a phone can join mid-stream and a
+  dropped packet doesn't spoil the next. MP3 runs without its bit reservoir
+  for this reason. When the last phone on a codec leaves, its encoder stops.
+- Each phone gets a **bounded queue** of `--max-queue-ms` worth of packets
+  (10 Opus packets) and its own **client thread**. If the queue is full,
+  that phone loses the packet. The server logs this and does not let a
+  backlog build up.
+- The kernel **send buffer** is limited to ~100 ms at the codec's bitrate (at
+  least 4 KiB), so stale audio doesn't pile up in the kernel during a Wi-Fi
+  stall. `TCP_NODELAY` is on. A socket that stays unwritable for 5 s is
+  closed.
+- The **accept thread** starts a client thread for each connection. That
+  thread reads the hello, picks the codec, starting its encoder if needed,
+  sends the header, then writes the packets.
 
 ### Wire protocol
 
-All integers are little-endian. After the header the stream is raw
-interleaved PCM until the connection closes.
+All integers are little-endian. The phone speaks first: a hello listing the
+codecs it can decode. The server answers with a header naming the codec it
+chose, then sends length-prefixed packets until the connection closes.
 
 ```
-offset  0        4        6        8                12       14       16
-        +--------+--------+--------+----------------+--------+--------+---------------------
-        | "AASK" | version| chans  | sample rate Hz | bits   | 0      | PCM frames ...
-        |        | = 1    | 1 or 2 | e.g. 48000     | = 16   | reserved
-        +--------+--------+--------+----------------+--------+--------+---------------------
+hello (phone → server)
+offset  0        4        6        7        8
+        +--------+--------+--------+--------+------------------------------------+
+        | "AASK" | version| count N| 0      | N × (codec ID, flags)              |
+        |        | = 2    |        |        | flags bit 0 = hardware decoder     |
+        +--------+--------+--------+--------+------------------------------------+
 
-stereo PCM:  | L int16 | R int16 | L int16 | R int16 | ...   (4 bytes per frame)
+header (server → phone), then packets
+offset  0        4        6        8                12       14      15   16             20             24       26     28
+        +--------+--------+--------+----------------+--------+-------+----+--------------+--------------+--------+------+-------------+
+        | "AASK" | version| chans  | sample rate Hz | bits   | codec | 0  | samples per  | bitrate      | setup  | 0    | setup data  |
+        |        | = 2    | 1 or 2 | e.g. 48000     | = 16   | ID    |    | packet       | bit/s, 0=VBR | len L  |      | (L bytes)   |
+        +--------+--------+--------+----------------+--------+-------+----+--------------+--------------+--------+------+-------------+
+
+packet:  | length (4 bytes) | packet bytes ... |
 ```
 
-| Offset | Size | Field |
-|---:|---:|---|
-| 0 | 4 | Magic `AASK` |
-| 4 | 2 | Protocol version, `1` |
-| 6 | 2 | Channels, `1` or `2` |
-| 8 | 4 | Sample rate in Hz |
-| 12 | 2 | Bits per sample, `16` (signed) |
-| 14 | 2 | Reserved, `0` |
+| Codec ID | Codec | One packet | Setup data |
+|---:|---|---|---|
+| 0 | PCM | One captured block of interleaved S16LE samples | none |
+| 1 | Opus | One 20 ms Opus packet | `OpusHead` identification header ([RFC 7845](https://www.rfc-editor.org/rfc/rfc7845#section-5.1)) |
+| 2 | MP3 | One Layer III frame (1152 samples per channel at 32 kHz and up) | none |
+| 3 | FLAC | One 20 ms frame | `fLaC` and the STREAMINFO block |
+| 255 | none | The server refuses the phone | the reason, in UTF-8 |
 
-The header lets the app check that it reached the right kind of server and
-set up the `AudioTrack` to match. It also leaves room to change the format
-later without breaking older apps. The layout is defined in
-[`server/src/net.rs`](server/src/net.rs) and parsed in
-[`StreamPlayer.kt`](android/app/src/main/java/dev/audiosink/StreamPlayer.kt).
+The app passes the setup data to `MediaCodec` as its codec-specific data, so
+the decoder is ready before the first packet. Both ends keep the version 1
+format working:
+
+- **New server, old app.** The old app sends no hello. After 1 s of silence
+  the server sends it the 16-byte version 1 header (bytes 14–15 zero) and
+  raw PCM without length prefixes.
+- **Old server, new app.** The old server ignores the hello and sends the
+  version 1 header at once. The app sees version 1 and plays raw PCM.
+
+The layout is defined in [`server/src/net.rs`](server/src/net.rs) and
+parsed in [`Protocol.kt`](android/app/src/main/java/dev/audiosink/Protocol.kt),
+whose unit tests check it byte for byte.
 
 ### Connection and reconnection
 
@@ -360,16 +445,17 @@ sequenceDiagram
     participant A as Audio Sink app
     participant S as Server
     A->>S: TCP connect (5 s timeout)
-    S-->>A: 16-byte header
-    A->>A: check magic, version, format
-    A->>A: create AudioTrack and start it
+    A->>S: hello: Opus (hw?), MP3, FLAC, PCM
+    S->>S: first --codec entry the phone listed
+    S-->>A: header: codec, packet size, setup data
+    A->>A: open its decoder, hardware first
     loop while connected
-        S-->>A: PCM, 192 kB/s, silence included
-        A->>A: if more than 200 ms waits in the socket, skip to 40 ms
-        A->>A: write a 10 ms block to AudioTrack
+        S-->>A: packets, 16 kB/s for Opus, silence included
+        A->>A: if more than 200 ms of packets wait, drop to the newest 40 ms
+        A->>A: decode a packet, write the audio to AudioTrack
     end
     Note over A,S: EOF, error, or 5 s without data
-    A->>A: release AudioTrack, show the reason
+    A->>A: release decoder and AudioTrack, show the reason
     loop until the server answers or Disconnect
         A->>A: wait 2 s, 4 s, 8 s ... up to the limit
         Note right of A: Retry now or joining a network ends the wait early
@@ -385,7 +471,8 @@ reconnect even when TCP itself hasn't noticed.
 stateDiagram-v2
     [*] --> Idle
     Idle --> Connecting: tap Connect
-    Connecting --> Playing: header accepted
+    Connecting --> Playing: header accepted, decoder started
+    Connecting --> Connecting: decoder failed, try without it
     Connecting --> Waiting: refused, unreachable, timeout, bad header
     Playing --> Waiting: connection lost
     Waiting --> Connecting: wait over, Retry now, or joined a network
@@ -396,8 +483,8 @@ stateDiagram-v2
 
 **Backoff.** The wait after *n* failures in a row is
 `min(2 s × 2^(n−1), limit)`, times a random factor between 0.9 and 1.1. The
-count resets when a header is accepted, so a dropped connection is retried
-after about 2 s. The wait is a timed wait on a condition variable, so
+count resets once a header is accepted and its decoder has started, so a
+dropped connection is retried after about 2 s. The wait is a timed wait on a condition variable, so
 **Retry now**, a new limit, a network change or Disconnect can wake it
 early. A new limit doesn't start the wait over; it moves the time of the
 next try. The schedule is unit-tested in
@@ -407,24 +494,28 @@ next try. The schedule is unit-tested in
 
 ```mermaid
 flowchart LR
-    a["Capture<br/>10 ms block"] --> b["Server queue<br/>up to 200 ms<br/>drops when full"]
+    a["Capture<br/>10 ms block"] --> enc["Encoder<br/>20 ms Opus packet<br/>+ 6.5 ms look-ahead"]
+    enc --> b["Server queue<br/>up to 200 ms<br/>drops when full"]
     b --> c["Kernel send buffer<br/>~100 ms"]
     c --> w(("Wi-Fi"))
     w --> d["Phone socket<br/>skips ahead past 200 ms"]
-    d --> e["AudioTrack<br/>~80 ms"]
+    d --> dec["MediaCodec<br/>decoder"]
+    dec --> e["AudioTrack<br/>~80 ms"]
     e --> f["Phone audio output"]
 ```
 
 When the network is healthy, the server queue, kernel buffers and phone
-socket are nearly empty. The delay is then about one 10 ms block plus the
-80 ms `AudioTrack` buffer plus the phone's own output latency. The other
-buffers only fill when something goes wrong, and each has a cap:
+socket are nearly empty. The delay is then about one 10 ms block, plus the
+codec's packet and look-ahead (about 27 ms for Opus, 24 ms plus about 23 ms
+of encoder delay for MP3, 20 ms for FLAC, none for PCM), plus the 80 ms
+`AudioTrack` buffer and the phone's own output latency. The other buffers
+only fill when something goes wrong, and each has a cap:
 
 | Where | Normal | Cap | What happens at the cap |
 |---|---|---|---|
-| Server queue (per phone) | near empty | 200 ms (`--max-queue-ms`) | New blocks are dropped for that phone |
+| Server queue (per phone) | near empty | 200 ms (`--max-queue-ms`) | New packets are dropped for that phone |
 | Kernel send buffer | near empty | ~100 ms | Writer thread waits; the queue above fills |
-| Phone socket backlog | near empty | 200 ms | App skips ahead, keeping 40 ms |
+| Phone backlog | near empty | 200 ms of packets | App drops the oldest packets, keeping 40 ms |
 | `AudioTrack` buffer | ~80 ms | the larger of 80 ms and 2× Android's minimum | `write` blocks until there's room |
 
 **Clock drift.** The PC's sound card and the phone's DAC each run on their
@@ -445,7 +536,8 @@ way: the backlog it leaves is skipped instead of played late.
 flowchart TB
     ui["MainActivity<br/>IP and port fields, Connect button, status,<br/>Retry section with countdown"]
     svc["PlayerService<br/>foreground service, type mediaPlayback"]
-    sp["StreamPlayer<br/>socket, AudioTrack and backoff thread"]
+    sp["StreamPlayer<br/>socket, codec choice, decoder,<br/>AudioTrack and backoff thread"]
+    dec["CodecSupport + AudioDecoder<br/>MediaCodecList probe, MediaCodec"]
     notif["Notification<br/>status, countdown, Retry now, Disconnect"]
     net["ConnectivityManager<br/>default network callback"]
     locks["Partial wake lock while connected<br/>Wi-Fi locks only while playing"]
@@ -458,6 +550,7 @@ flowchart TB
     notif -->|"Retry now, Disconnect"| svc
     net -->|"joined a network"| svc
     sp -->|"Connecting, Playing, Waiting"| svc
+    sp --> dec
 ```
 
 - **`MainActivity`** checks the IP and port and saves them, along with the
@@ -478,11 +571,19 @@ flowchart TB
     countdown timer, so it doesn't need updating every second.
   - A generation counter discards late updates from a player that was
     already stopped.
-- **`StreamPlayer`** does the networking, playback and backoff on one thread
-  at `THREAD_PRIORITY_URGENT_AUDIO`. It reports *Connecting*, *Playing* or
-  *Waiting*. A *Waiting* report carries the reason in readable words, such
-  as *nothing is listening on port 4010* or *the PC is not on the network*,
-  plus the time of the next try.
+- **`StreamPlayer`** does the networking, decoding, playback and backoff on
+  one thread at `THREAD_PRIORITY_URGENT_AUDIO`. It reports *Connecting*,
+  *Playing* (with the codec and decoder type) or *Waiting*. A *Waiting*
+  report carries the reason in readable words, such as *nothing is
+  listening on port 4010* or *the PC is not on the network*, plus the time
+  of the next try.
+- **`CodecSupport`** asks `MediaCodecList` once per Connect which Opus, MP3
+  and FLAC decoders the phone has, hardware-accelerated ones first.
+  **`AudioDecoder`** runs the chosen one with `MediaCodec` in synchronous
+  mode and plays its output through an `AudioTrack` that follows the
+  decoder's output format; Opus always decodes to 48 kHz. A decoder that
+  fails is remembered until Disconnect, and the next connection leaves it
+  out.
 - The app needs no AndroidX or other libraries; it uses only the Android
   framework and the Kotlin standard library. It needs Android 8.0 or later
   (`minSdk` 26) and targets API 35.
@@ -515,7 +616,12 @@ directly with `adb` or a file manager without setting up a release keystore.
 │   └── src/
 │       ├── main.rs               CLI, Ctrl+C handling, capture loop, address listing
 │       ├── sink.rs               null-sink module, default output, monitor capture, crash recovery
-│       └── net.rs                wire header, broadcaster, per-client writer threads
+│       ├── net.rs                protocol, codec choice, broadcaster, per-client threads
+│       └── codec/
+│           ├── mod.rs            codec list, encoder trait, PCM, framing
+│           ├── opus.rs           Opus encoder and OpusHead
+│           ├── mp3.rs            LAME encoder and frame splitting
+│           └── flac.rs           FLAC encoder and STREAMINFO
 └── android/                      Android app (Kotlin)
     ├── build.gradle.kts, settings.gradle.kts, gradlew
     └── app/src/
@@ -524,10 +630,15 @@ directly with `adb` or a file manager without setting up a release keystore.
         │   ├── java/dev/audiosink/
         │   │   ├── MainActivity.kt   the IP/port screen and Retry section
         │   │   ├── PlayerService.kt  foreground service, notification, locks, network watch
-        │   │   └── StreamPlayer.kt   socket, header parsing, AudioTrack playback, backoff
+        │   │   ├── StreamPlayer.kt   connection loop, backlog, decoder fallback, backoff
+        │   │   ├── Protocol.kt       hello, header parsing, packet reading
+        │   │   ├── Codec.kt          codec list, decoder probing
+        │   │   └── AudioDecoders.kt  MediaCodec decoding, AudioTrack output
         │   └── res/                  layout, strings, themes, icons
         └── test/java/dev/audiosink/
-            └── RetryDelayTest.kt     backoff schedule
+            ├── RetryDelayTest.kt     backoff schedule
+            ├── ProtocolTest.kt       wire format
+            └── CodecTest.kt          codec IDs, decoder fallback
 ```
 
 ### Main dependencies
@@ -536,6 +647,10 @@ directly with `adb` or a file manager without setting up a release keystore.
 |---|---|---|---|
 | Linux | PipeWire `pipewire-pulse` or PulseAudio | system | Sound server providing `module-null-sink` |
 | Linux | [`libpulse-binding`](https://crates.io/crates/libpulse-binding), [`libpulse-simple-binding`](https://crates.io/crates/libpulse-simple-binding) | 2.30, 2.29 | Load and unload the module, set the default output, record the monitor |
+| Linux | [`opus`](https://crates.io/crates/opus) (libopus, built by `opusic-sys`) | 0.4 (libopus 1.6.1) | Opus encoder; BSD-licensed |
+| Linux | [`mp3lame-encoder`](https://crates.io/crates/mp3lame-encoder) (LAME, built by `mp3lame-sys`) | 0.3 | MP3 encoder; LGPL |
+| Linux | [`flacenc`](https://crates.io/crates/flacenc) | 0.5 | FLAC encoder in pure Rust; Apache-2.0 |
 | Linux | `clap`, `ctrlc`, `socket2`, `if-addrs`, `anyhow`, `env_logger` | see `Cargo.lock` | CLI, signals, socket options, address listing, errors, logging |
 | Android | Android Gradle Plugin / Kotlin / Gradle | 8.7.3 / 2.0.21 / 8.11.1 | Build |
+| Android | `MediaCodec`, `MediaCodecList` | framework | Opus, MP3 and FLAC decoding, hardware first |
 | Android | `AudioTrack`, foreground service | framework | Playback that survives screen off |
