@@ -17,6 +17,16 @@
     <string name="mono">mono</string>
     <string name="stereo">stereo</string>
 
+    <string name="mic_title">Microphone</string>
+    <string name="mic_explanation">Sends this phone\'s microphone to the PC, where it shows up as an input called Android Microphone. Android lets the app use the microphone only while this screen is open, so sending stops when you switch apps or the screen turns off, and starts again when you come back.</string>
+    <string name="mic_switch">Send the microphone to the PC</string>
+    <string name="mic_status_off">Off.</string>
+    <string name="mic_status_denied">Microphone access was denied. Tap here to allow it in Android\'s settings, then turn the switch on.</string>
+    <string name="mic_status_not_connected">Starts when you tap Connect.</string>
+    <string name="mic_status_connecting">Connecting…</string>
+    <string name="mic_status_sending">Sending (%1$s, %2$d Hz mono).</string>
+    <string name="mic_status_waiting">Not sending: %1$s. Trying again shortly.</string>
+
     <string name="retry_title">Retry</string>
     <string name="retry_explanation">While connected, the app keeps looking for the server until it shows up, for example when the PC comes home or the server is started. After a failed try it waits 2 s, then twice as long after each further failure, up to the limit below. It also tries straight away when the phone joins a network.</string>
     <string name="retry_limit_label">Longest wait</string>

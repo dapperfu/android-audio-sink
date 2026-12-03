@@ -3,12 +3,15 @@ package dev.audiosink
 import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Activity
+import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.provider.Settings
 import android.view.View
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
@@ -17,6 +20,7 @@ import android.widget.ArrayAdapter
 import android.widget.Button
 import android.widget.EditText
 import android.widget.Spinner
+import android.widget.Switch
 import android.widget.TextView
 import dev.audiosink.StreamPlayer.State
 
@@ -28,9 +32,20 @@ class MainActivity : Activity() {
     private lateinit var retryLimit: Spinner
     private lateinit var retryStatus: TextView
     private lateinit var retryNowButton: Button
+    private lateinit var micSwitch: Switch
+    private lateinit var micStatus: TextView
     private val prefs by lazy { getSharedPreferences("connection", MODE_PRIVATE) }
     private val handler = Handler(Looper.getMainLooper())
     private val tick = Runnable { render() }
+
+    /** Sends the microphone; exists only while this screen has focus. See [updateMic]. */
+    private var mic: MicStreamer? = null
+    private var micState: MicStreamer.State? = null
+    /** Discards late reports from a streamer that was already stopped. */
+    private var micGeneration = 0
+    private var hasFocus = false
+    /** The user turned the microphone permission down. */
+    private var micDenied = false
 
     @SuppressLint("SetTextI18n") // A port number is not locale-formatted.
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -43,6 +58,8 @@ class MainActivity : Activity() {
         retryLimit = findViewById(R.id.retry_limit)
         retryStatus = findViewById(R.id.retry_status)
         retryNowButton = findViewById(R.id.retry_now)
+        micSwitch = findViewById(R.id.mic_switch)
+        micStatus = findViewById(R.id.mic_status)
 
         if (savedInstanceState == null) {
             hostInput.setText(prefs.getString(KEY_HOST, ""))
@@ -56,6 +73,7 @@ class MainActivity : Activity() {
         }
         retryNowButton.setOnClickListener { PlayerService.retryNow(this) }
         setUpRetryLimit()
+        setUpMic()
         requestNotificationPermission()
     }
 
@@ -65,10 +83,97 @@ class MainActivity : Activity() {
         render()
     }
 
+    override fun onResume() {
+        super.onResume()
+        hasFocus = true
+        updateMic()
+    }
+
+    override fun onPause() {
+        hasFocus = false
+        updateMic()
+        super.onPause()
+    }
+
     override fun onStop() {
         PlayerService.listener = null
         handler.removeCallbacks(tick)
         super.onStop()
+    }
+
+    private fun setUpMic() {
+        micSwitch.isChecked = prefs.getBoolean(KEY_MIC, false) && hasMicPermission()
+        micSwitch.setOnCheckedChangeListener { _, on ->
+            prefs.edit().putBoolean(KEY_MIC, on).apply()
+            if (on) {
+                micDenied = false
+                if (!hasMicPermission()) requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), REQUEST_MIC)
+            }
+            updateMic()
+        }
+        // Once the user has refused twice, Android stops asking; the setting is in the app's details.
+        micStatus.setOnClickListener {
+            if (micDenied) {
+                startActivity(
+                    Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", packageName, null)),
+                )
+            }
+        }
+    }
+
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode != REQUEST_MIC || hasMicPermission()) return
+        micSwitch.isChecked = false
+        micDenied = true
+        renderMic()
+    }
+
+    private fun hasMicPermission() =
+        checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+
+    /**
+     * Sends the microphone while this screen has focus, the switch is on, the
+     * app may record, and the app is connected (or trying to connect) to a
+     * server. Android only lets the app record in the foreground, so losing
+     * focus stops it.
+     */
+    private fun updateMic() {
+        val wanted = hasFocus && micSwitch.isChecked && hasMicPermission() && PlayerService.isActive
+        val current = mic
+        if (!wanted) {
+            if (current != null) {
+                current.stop()
+                mic = null
+                micState = null
+                micGeneration++
+            }
+        } else if (current == null || current.host != PlayerService.host || current.port != PlayerService.port) {
+            current?.stop()
+            val generation = ++micGeneration
+            micState = MicStreamer.State.Connecting
+            mic = MicStreamer(PlayerService.host, PlayerService.port) { state ->
+                handler.post {
+                    if (generation == micGeneration) {
+                        micState = state
+                        renderMic()
+                    }
+                }
+            }.also { it.start() }
+        }
+        renderMic()
+    }
+
+    private fun renderMic() {
+        micStatus.text = when {
+            !micSwitch.isChecked -> getString(if (micDenied) R.string.mic_status_denied else R.string.mic_status_off)
+            !PlayerService.isActive -> getString(R.string.mic_status_not_connected)
+            else -> when (val state = micState) {
+                null, MicStreamer.State.Connecting -> getString(R.string.mic_status_connecting)
+                is MicStreamer.State.Sending -> getString(R.string.mic_status_sending, state.codec, state.rate)
+                is MicStreamer.State.Waiting -> getString(R.string.mic_status_waiting, state.reason)
+            }
+        }
     }
 
     private fun setUpRetryLimit() {
@@ -139,6 +244,8 @@ class MainActivity : Activity() {
             }
         }
         retryNowButton.isEnabled = state is State.Waiting
+        // Connect and Disconnect start and stop the microphone too.
+        updateMic()
     }
 
     private fun formatSeconds(seconds: Long): String =
@@ -158,6 +265,8 @@ class MainActivity : Activity() {
         const val KEY_HOST = "host"
         const val KEY_PORT = "port"
         const val KEY_MAX_RETRY_DELAY_MS = "max_retry_delay_ms"
+        const val KEY_MIC = "mic"
         const val DEFAULT_PORT = 4010
+        const val REQUEST_MIC = 1
     }
 }
