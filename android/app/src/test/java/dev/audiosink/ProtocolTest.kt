@@ -102,6 +102,50 @@ class ProtocolTest {
         assertEquals(6_500_000L, Protocol.opusPreSkipNanos(opusHead(312)))
     }
 
+    /** A microphone reply as server/src/mic.rs writes it. */
+    private fun micReply(codecId: Int, bitrate: Int, reason: String = ""): ByteArray {
+        val reasonBytes = reason.toByteArray()
+        return ByteBuffer.allocate(16 + reasonBytes.size).order(ByteOrder.LITTLE_ENDIAN)
+            .put("AASM".toByteArray()).putShort(1).put(codecId.toByte()).put(0)
+            .putInt(bitrate).putShort(reasonBytes.size.toShort()).putShort(0).put(reasonBytes)
+            .array()
+    }
+
+    @Test
+    fun micHelloGivesTheFormatAndCodecs() {
+        val hello = Protocol.micHello(48_000, 1, listOf(Codec.OPUS, Codec.PCM))
+        val expected = "AASM".toByteArray() + byteArrayOf(1, 0, 1, 2, 0x80.toByte(), 0xBB.toByte(), 0, 0, 1, 0)
+        assertArrayEquals(expected, hello)
+    }
+
+    @Test
+    fun readsAMicReply() {
+        val reply = Protocol.readMicReply(stream(micReply(1, 64_000)))
+        assertEquals(Codec.OPUS, reply.codec)
+        assertEquals(64_000, reply.bitrate)
+    }
+
+    @Test
+    fun micRefusalCarriesTheServersReason() {
+        val error = assertThrows(ServerRefusedException::class.java) {
+            Protocol.readMicReply(stream(micReply(255, 0, "busy")))
+        }
+        assertEquals("busy", error.message)
+    }
+
+    @Test
+    fun anOldServerHangsUpOnTheMicrophone() {
+        assertThrows(MicUnsupportedException::class.java) { Protocol.readMicReply(stream()) }
+        assertThrows(ProtocolException::class.java) {
+            Protocol.readMicReply(stream(header(2, 1, 960, 128_000, opusHead(312))))
+        }
+    }
+
+    @Test
+    fun micPacketsAreLengthPrefixed() {
+        assertArrayEquals(byteArrayOf(3, 0, 0, 0, 7, 8, 9), Protocol.frame(byteArrayOf(7, 8, 9)))
+    }
+
     @Test
     fun backlogLimitsAreCountedInPackets() {
         val opus = Protocol.readHeader(stream(header(2, 1, 960, 128_000, opusHead(312))))

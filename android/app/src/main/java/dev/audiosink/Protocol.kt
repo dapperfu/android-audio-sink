@@ -1,6 +1,7 @@
 package dev.audiosink
 
 import java.io.DataInputStream
+import java.io.EOFException
 import java.io.IOException
 import java.net.ProtocolException
 import java.nio.ByteBuffer
@@ -14,6 +15,9 @@ import kotlin.math.ceil
  *
  * A server that predates codecs ignores the hello and sends a version 1
  * header followed by raw PCM, which this app still plays.
+ *
+ * The microphone goes the other way, on a connection of its own: see
+ * [micHello] and server/src/mic.rs.
  */
 object Protocol {
     private val MAGIC = "AASK".toByteArray(Charsets.US_ASCII)
@@ -96,7 +100,63 @@ object Protocol {
         val preSkip = (opusHead[10].toInt() and 0xFF) or ((opusHead[11].toInt() and 0xFF) shl 8)
         return preSkip * 1_000_000_000L / 48_000
     }
+
+    private val MIC_MAGIC = "AASM".toByteArray(Charsets.US_ASCII)
+    const val MIC_VERSION = 1
+    private const val MIC_HELLO_BYTES = 12
+    private const val MIC_REPLY_BYTES = 16
+
+    /** Offers the microphone at [rate] Hz with [channels], in any of [codecs], the phone's preference first. */
+    fun micHello(rate: Int, channels: Int, codecs: List<Codec>): ByteArray {
+        val hello = ByteBuffer.allocate(MIC_HELLO_BYTES + codecs.size).order(ByteOrder.LITTLE_ENDIAN)
+        hello.put(MIC_MAGIC).putShort(MIC_VERSION.toShort()).put(channels.toByte()).put(codecs.size.toByte())
+        hello.putInt(rate)
+        for (codec in codecs) hello.put(codec.wireId.toByte())
+        return hello.array()
+    }
+
+    /**
+     * Reads the server's answer to [micHello]. Throws [ServerRefusedException]
+     * when the server turns the microphone away, and [MicUnsupportedException]
+     * when it closes the connection without answering, as servers from before
+     * microphones do.
+     */
+    fun readMicReply(input: DataInputStream): MicReply {
+        val bytes = ByteArray(MIC_REPLY_BYTES)
+        try {
+            input.readFully(bytes)
+        } catch (_: EOFException) {
+            throw MicUnsupportedException()
+        }
+        val reply = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
+        val magic = ByteArray(MIC_MAGIC.size).also { reply.get(it) }
+        if (!magic.contentEquals(MIC_MAGIC)) throw ProtocolException("not an Android Audio Sink server")
+        val version = reply.short.toInt() and 0xFFFF
+        if (version != MIC_VERSION) throw ProtocolException("unsupported microphone protocol version $version")
+        val codecId = reply.get().toInt() and 0xFF
+        reply.get()
+        val bitrate = reply.int
+        val reasonBytes = reply.short.toInt() and 0xFFFF
+        if (reasonBytes > MAX_SETUP_BYTES) throw ProtocolException("a reason of $reasonBytes bytes is too long")
+        val reason = String(ByteArray(reasonBytes).also { input.readFully(it) }, Charsets.UTF_8)
+
+        if (codecId == REFUSED) throw ServerRefusedException(reason)
+        val codec = Codec.fromWireId(codecId)
+            ?: throw ProtocolException("the server asked for codec $codecId, which this app doesn't know")
+        return MicReply(codec, bitrate)
+    }
+
+    /** A packet as it goes on the wire: its 4-byte little-endian length, then the bytes. */
+    fun frame(packet: ByteArray): ByteArray =
+        ByteBuffer.allocate(Int.SIZE_BYTES + packet.size).order(ByteOrder.LITTLE_ENDIAN)
+            .putInt(packet.size).put(packet).array()
 }
+
+/** How the server wants the microphone: in [codec], encoded at [bitrate] bits/s (0 for PCM). */
+class MicReply(val codec: Codec, val bitrate: Int)
+
+/** The server closed the microphone connection without answering, as servers from before microphones do. */
+class MicUnsupportedException : IOException("the server doesn't take a microphone; update it")
 
 /** The server answered but won't stream to this phone, for [message]. */
 class ServerRefusedException(reason: String) : IOException(reason)
