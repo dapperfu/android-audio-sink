@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Audio Sink</string>
+    <string name="instructions">Run android-audio-sink on the Linux machine, then enter one of the addresses it prints.</string>
+    <string name="host_hint">IP address</string>
+    <string name="port_hint">Port</string>
+    <string name="connect">Connect</string>
+    <string name="disconnect">Disconnect</string>
+    <string name="status_idle">Not connected</string>
+    <string name="status_connecting">Connecting to %1$s:%2$d…</string>
+    <string name="error_host">Enter the IP address shown by the Linux server</string>
+    <string name="error_port">Enter a port from 1 to 65535</string>
+    <string name="notification_channel">Playback</string>
+</resources>
