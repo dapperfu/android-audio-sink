@@ -1,10 +1,13 @@
 //! Exposes a virtual audio output on this machine and streams whatever is
-//! played into it to the Android Audio Sink app over TCP.
+//! played into it to the Android Audio Sink app over TCP. Also exposes a
+//! virtual microphone that carries the phone's microphone while the app is
+//! open on its screen.
 //!
-//! Runs in the foreground; Ctrl+C removes the sink and restores the previous
-//! default output.
+//! Runs in the foreground; Ctrl+C removes both devices and restores the
+//! previous default output.
 
 mod codec;
+mod mic;
 mod net;
 mod sink;
 
@@ -17,8 +20,9 @@ use clap::Parser;
 use log::{error, info, warn};
 
 use crate::codec::{Codec, Settings};
+use crate::mic::Microphone;
 use crate::net::{Broadcaster, StreamFormat};
-use crate::sink::{Capture, VirtualSink};
+use crate::sink::{Capture, VirtualSink, VirtualSource};
 
 #[derive(Parser, Debug)]
 #[command(version, about)]
@@ -73,6 +77,22 @@ struct Args {
     /// 192, 224, 256 or 320
     #[arg(long, default_value_t = 192)]
     mp3_bitrate: u32,
+
+    /// Don't add the microphone input, and turn away phones that offer their microphone
+    #[arg(long)]
+    no_mic: bool,
+
+    /// Internal name of the microphone source
+    #[arg(long, default_value = "android_microphone")]
+    mic_name: String,
+
+    /// Name of the microphone shown in the sound settings
+    #[arg(long, default_value = "Android Microphone")]
+    mic_description: String,
+
+    /// Opus bitrate the phone sends its microphone at, in kbit/s
+    #[arg(long, default_value_t = 64, value_parser = clap::value_parser!(u32).range(6..=510))]
+    mic_opus_bitrate: u32,
 }
 
 fn main() {
@@ -128,10 +148,33 @@ fn run(args: Args) -> Result<()> {
     };
     let codecs = usable_codecs(&args.codec, &format, &settings)?;
 
-    let broadcaster = Broadcaster::new(format, codecs.clone(), settings, args.max_queue_ms);
+    // The microphone is extra: without it, the phone still plays.
+    let source = if args.no_mic {
+        None
+    } else {
+        VirtualSource::create(
+            &args.mic_name,
+            &args.mic_description,
+            mic::RATE,
+            mic::CHANNELS,
+        )
+        .inspect_err(|e| warn!("Continuing without the microphone input: {e:#}"))
+        .ok()
+    };
+    let microphone = source
+        .as_ref()
+        .map(|source| Microphone::new(source.feed_sink(), args.mic_opus_bitrate));
+
+    let broadcaster = Broadcaster::new(
+        format,
+        codecs.clone(),
+        settings,
+        args.max_queue_ms,
+        microphone,
+    );
     broadcaster.accept_on(listener)?;
 
-    print_banner(&args, &sink, &codecs, &settings);
+    print_banner(&args, &sink, source.is_some(), &codecs, &settings);
 
     // The monitor delivers audio continuously, silence included, so this
     // loop wakes every block and notices Ctrl+C promptly.
@@ -141,10 +184,11 @@ fn run(args: Args) -> Result<()> {
         broadcaster.send(&block);
     }
 
-    // Close client connections, then the capture stream, then remove the sink.
+    // Close client connections, then the capture stream, then remove the devices.
     drop(broadcaster);
     drop(capture);
     drop(sink);
+    drop(source);
     Ok(())
 }
 
@@ -171,7 +215,13 @@ fn usable_codecs(
     Ok(usable)
 }
 
-fn print_banner(args: &Args, sink: &VirtualSink, codecs: &[Codec], settings: &Settings) {
+fn print_banner(
+    args: &Args,
+    sink: &VirtualSink,
+    microphone: bool,
+    codecs: &[Codec],
+    settings: &Settings,
+) {
     let format = StreamFormat {
         rate: args.rate,
         channels: args.channels,
@@ -199,6 +249,14 @@ fn print_banner(args: &Args, sink: &VirtualSink, codecs: &[Codec], settings: &Se
         "  Codecs:        {} (first one the phone can decode)",
         codecs.join(", ")
     );
+    if microphone {
+        println!(
+            "  Microphone:    \"{}\" input, from the phone while the app is on its screen",
+            args.mic_description
+        );
+    } else {
+        println!("  Microphone:    off");
+    }
     println!(
         "  In the Android app, enter one of these addresses and port {}:",
         args.port

@@ -42,6 +42,11 @@
 //! | 2        | MP3   | one Layer III frame         | none                            |
 //! | 3        | FLAC  | one 20 ms frame             | `fLaC` and the STREAMINFO block |
 //!
+//! # Microphone
+//!
+//! A phone that sends its microphone opens a second connection whose hello
+//! starts with `AASM` instead of `AASK`; see [`crate::mic`].
+//!
 //! # Version 1
 //!
 //! Earlier versions of the app send no hello. A connection that stays silent
@@ -60,12 +65,13 @@ use log::{error, info, warn};
 use socket2::SockRef;
 
 use crate::codec::{self, Codec, Encoder, Settings, StreamInfo};
+use crate::mic::{self, Microphone};
 
 pub const MAGIC: &[u8; 4] = b"AASK";
 const LEGACY_VERSION: u16 = 1;
 pub const PROTOCOL_VERSION: u16 = 2;
 pub const BITS_PER_SAMPLE: u16 = 16;
-const HELLO_LEN: usize = 8;
+const HELLO_LEN: usize = mic::HELLO_START_LEN;
 /// Codec ID in a header that turns the phone away.
 const REFUSED: u8 = 255;
 /// Packets carry a 4-byte length; version 1 clients get them without it.
@@ -144,6 +150,8 @@ enum Hello {
     /// An app that predates codecs: version 1, PCM only.
     Legacy,
     Codecs(Vec<Offer>),
+    /// A phone that sends its microphone; [`mic`] reads the rest of its hello.
+    Microphone([u8; HELLO_LEN]),
 }
 
 /// Reads the phone's hello, or notices that none is coming.
@@ -161,6 +169,9 @@ fn read_hello(stream: &mut TcpStream) -> Result<Hello> {
     stream
         .read_exact(&mut fixed[first..])
         .context("reading the hello")?;
+    if &fixed[0..4] == mic::MAGIC {
+        return Ok(Hello::Microphone(fixed));
+    }
     let count = parse_hello_start(&fixed)?;
     let mut entries = vec![0u8; count * 2];
     stream
@@ -206,6 +217,7 @@ fn candidates(server_order: &[Codec], hello: &Hello) -> Vec<Offer> {
     let offers = match hello {
         Hello::Legacy => &legacy[..],
         Hello::Codecs(offers) => offers,
+        Hello::Microphone(_) => &[],
     };
     server_order
         .iter()
@@ -233,6 +245,8 @@ struct Shared {
     settings: Settings,
     max_queue_ms: u32,
     streams: Mutex<Vec<EncodedStream>>,
+    /// None with `--no-mic`.
+    microphone: Option<Microphone>,
 }
 
 /// A client's place in a stream.
@@ -288,7 +302,8 @@ impl Shared {
 }
 
 /// Encodes captured audio once per codec in use and fans the packets out to
-/// every client of that codec.
+/// every client of that codec. Also takes the microphone of a phone that
+/// sends it.
 ///
 /// Each client has its own writer thread fed through a bounded queue. A
 /// client that cannot keep up loses packets instead of building up latency
@@ -299,11 +314,14 @@ pub struct Broadcaster {
 
 impl Broadcaster {
     /// `codecs` must already be checked against `format` and `settings`.
+    /// Phones that offer their microphone are turned away without a
+    /// `microphone`.
     pub fn new(
         format: StreamFormat,
         codecs: Vec<Codec>,
         settings: Settings,
         max_queue_ms: u32,
+        microphone: Option<Microphone>,
     ) -> Self {
         Self {
             shared: Arc::new(Shared {
@@ -312,6 +330,7 @@ impl Broadcaster {
                 settings,
                 max_queue_ms,
                 streams: Mutex::default(),
+                microphone,
             }),
         }
     }
@@ -376,9 +395,12 @@ impl Broadcaster {
 
 impl Drop for Broadcaster {
     /// Closes every client connection: their writer threads end once their
-    /// queues are gone.
+    /// queues are gone, and the microphone's once its socket is shut.
     fn drop(&mut self) {
         self.shared.streams.lock().unwrap().clear();
+        if let Some(microphone) = &self.shared.microphone {
+            microphone.disconnect();
+        }
     }
 }
 
@@ -429,6 +451,9 @@ fn stream_to(shared: &Shared, stream: &mut TcpStream, peer: SocketAddr) -> Resul
     stream.set_nodelay(true)?;
     stream.set_write_timeout(Some(WRITE_TIMEOUT))?;
     let hello = read_hello(stream)?;
+    if let Hello::Microphone(start) = &hello {
+        return mic::serve(shared.microphone.as_ref(), stream, peer, start);
+    }
     let legacy = hello == Hello::Legacy;
     let format = shared.format;
 
