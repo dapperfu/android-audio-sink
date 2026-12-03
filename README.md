@@ -9,9 +9,10 @@ The project has two parts:
   output. Everything played into it is streamed to connected phones.
   Ctrl+C removes the device and switches back to the previous output.
 - **Android app** (`android/`, Kotlin). One screen: an IP address field, a
-  port field and a Connect button. Playback runs in a foreground service, so
-  it continues with the screen off, and the app reconnects on its own if the
-  connection drops.
+  port field, a Connect button and a Retry section. Playback runs in a
+  foreground service, so it continues with the screen off. After you tap
+  Connect, the app keeps looking for the server until you tap Disconnect, so
+  it can wait for a laptop that isn't home yet.
 
 `make` builds both.
 
@@ -26,7 +27,7 @@ The project has two parts:
 | **Broken laptop speakers** | The reason this project exists. Run the server and the phone becomes the laptop's speaker. All system sound, browser, video and music go to it. |
 | **Wireless headphones for a PC without Bluetooth** | Plug wired headphones into the phone, or pair Bluetooth headphones with the phone. The PC's audio follows the phone. |
 | **Listening from across the room** | Keep the phone next to you on the couch or bed while the PC plays video or music on the desk. It works anywhere the Wi-Fi reaches. |
-| **An old phone as a permanent desk speaker** | Leave a spare phone connected to powered speakers or a dock. Start the server when you want PC audio on them. |
+| **A phone wired to the house speakers** | Leave a spare phone plugged into the house speakers and a charger, and tap Connect once. While the laptop is away, the app waits and tries again at most every 30 s (adjustable). When you come home and start the server, the speakers start playing within that time, or immediately if you tap **Retry now**. See [Waiting for the PC](#waiting-for-the-pc-retry). |
 | **More than one room** | Several phones or tablets can connect to the same server at once, and each plays the same audio. |
 | **Temporary routing** | The device exists only while the server runs. Ctrl+C restores your previous output, so you can start and stop it at any time. |
 
@@ -82,6 +83,53 @@ sudo ufw allow 4010/tcp
 
 ---
 
+## Waiting for the PC (Retry)
+
+After you tap **Connect**, the app keeps looking for the server until you tap
+**Disconnect**. This covers a server that isn't running yet, a laptop that
+is away from home, and a connection that drops. Nothing needs to be done on
+the phone when the PC comes back.
+
+The **Retry** section of the app's screen shows and controls this:
+
+- **Longest wait**: 10 seconds, 30 seconds (default), 1 minute or 5
+  minutes. After a failed try the app waits 2 s, and doubles the wait after
+  each further failure until it reaches this limit. A successful connection
+  starts the sequence over. A new choice applies to the current wait
+  straight away.
+- **Countdown**: the number of failed tries in a row and the time to the
+  next try. The notification shows the same countdown.
+- **Retry now**: tries immediately, for example right after you start the
+  server. The notification has this button too.
+
+The app also tries immediately whenever the phone joins a network, for
+example when it reconnects to home Wi-Fi.
+
+| Longest wait | Tries per hour, at most | Longest time before the phone finds a server that just started |
+|---|---|---|
+| 10 seconds | about 360 | about 11 s |
+| 30 seconds | about 120 | about 33 s |
+| 1 minute | about 60 | about 66 s |
+| 5 minutes | about 12 | about 5½ min |
+
+Each try is one TCP connection attempt: a few small packets. If the PC is
+away, those are ARP lookups that get no answer. If the PC is home but the
+server isn't running, it's a SYN that gets a reset. Even at 10 seconds this
+is negligible traffic on a home network. Each wait varies by ±10% so that
+several phones don't all try at the same moment.
+
+While it waits, the app holds a partial wake lock so that tries happen on
+time with the screen off. Wi-Fi power saving is only blocked while audio is
+playing. For long waits, keep the phone on a charger.
+
+**Give the PC a fixed address.** The app remembers an IP address, so if the
+router gives the laptop a different one when it comes home, the phone keeps
+trying the old one. Reserve an address for the laptop in the router's DHCP
+settings. Alternatively, enter a host name the router resolves; the app
+looks it up again on every try.
+
+---
+
 ## Building
 
 | Command            | What it does |
@@ -91,7 +139,7 @@ sudo ufw allow 4010/tcp
 | `make android`     | Builds only the APK, installing the Android SDK first if needed |
 | `make run`         | Builds and runs the server (`make run ARGS="--port 5000"`) |
 | `make install-apk` | Installs the APK on a phone connected over `adb` |
-| `make test`        | Runs the server's unit tests |
+| `make test`        | Runs the server and Android unit tests |
 | `make deps`        | Installs the build packages with apt (uses `sudo`) |
 | `make clean`       | Removes build outputs (keeps the Android SDK and Gradle cache) |
 
@@ -147,7 +195,9 @@ sudo ufw allow from 192.168.1.50 to any port 4010 proto tcp
 | App says *Playing* but there's no sound | The PC application isn't using *Android Audio Sink*. Check Sound settings, or `pavucontrol` → Playback. Apps that were pinned to a specific output keep using it until you move them. |
 | *Nothing is listening on …* | The server isn't running, the port is different, or the firewall is blocking it. |
 | *No answer from …* | Wrong IP address, or the phone is on a different network, for example mobile data, or a guest Wi-Fi network that isolates clients. |
-| *The server stopped sending audio* | The PC went to sleep, or the Wi-Fi connection dropped. The app keeps retrying every 2 s. |
+| *The server stopped sending audio* | The PC went to sleep, or the Wi-Fi connection dropped. The app keeps trying; see [Waiting for the PC](#waiting-for-the-pc-retry). |
+| *The PC is not on the network* | The laptop is away or asleep, or its IP address changed. The app keeps trying. If the laptop is home and the server is running, check that its address still matches the one in the app. |
+| Phone didn't start playing when the PC came home | Wait for the countdown in the Retry section, or tap **Retry now**. If it still fails, the laptop probably got a new IP address; reserve one for it in the router. |
 | Audio stutters | Weak Wi-Fi signal. Move closer to the router, or use the 5 GHz band. The server log shows `is not keeping up` when it drops audio for a phone. |
 | Server was killed with `kill -9` | Run it again. It removes the leftover device, and on exit it restores the output that was the default before the crash. |
 
@@ -320,7 +370,11 @@ sequenceDiagram
     end
     Note over A,S: EOF, error, or 5 s without data
     A->>A: release AudioTrack, show the reason
-    A->>A: wait 2 s, then connect again
+    loop until the server answers or Disconnect
+        A->>A: wait 2 s, 4 s, 8 s ... up to the limit
+        Note right of A: Retry now or joining a network ends the wait early
+        A-->>S: TCP connect
+    end
 ```
 
 The server sends data continuously, so 5 seconds of silence on the socket
@@ -332,13 +386,22 @@ stateDiagram-v2
     [*] --> Idle
     Idle --> Connecting: tap Connect
     Connecting --> Playing: header accepted
-    Connecting --> Retrying: refused, timeout, bad header
-    Playing --> Retrying: connection lost
-    Retrying --> Connecting: after 2 s
+    Connecting --> Waiting: refused, unreachable, timeout, bad header
+    Playing --> Waiting: connection lost
+    Waiting --> Connecting: wait over, Retry now, or joined a network
     Connecting --> Idle: Disconnect
     Playing --> Idle: Disconnect
-    Retrying --> Idle: Disconnect
+    Waiting --> Idle: Disconnect
 ```
+
+**Backoff.** The wait after *n* failures in a row is
+`min(2 s × 2^(n−1), limit)`, times a random factor between 0.9 and 1.1. The
+count resets when a header is accepted, so a dropped connection is retried
+after about 2 s. The wait is a timed wait on a condition variable, so
+**Retry now**, a new limit, a network change or Disconnect can wake it
+early. A new limit doesn't start the wait over; it moves the time of the
+next try. The schedule is unit-tested in
+[`RetryDelayTest.kt`](android/app/src/test/java/dev/audiosink/RetryDelayTest.kt).
 
 ### Buffering and latency
 
@@ -380,35 +443,46 @@ way: the backlog it leaves is skipped instead of played late.
 
 ```mermaid
 flowchart TB
-    ui["MainActivity<br/>IP and port fields, Connect button, status"]
+    ui["MainActivity<br/>IP and port fields, Connect button, status,<br/>Retry section with countdown"]
     svc["PlayerService<br/>foreground service, type mediaPlayback"]
-    sp["StreamPlayer<br/>socket and AudioTrack thread"]
-    notif["Notification<br/>status and Disconnect"]
-    locks["Partial wake lock<br/>Wi-Fi high-perf and low-latency locks"]
-    ui -->|"startForegroundService(host, port)"| svc
-    ui -->|"stopService"| svc
-    svc -->|"status updates on main thread"| ui
+    sp["StreamPlayer<br/>socket, AudioTrack and backoff thread"]
+    notif["Notification<br/>status, countdown, Retry now, Disconnect"]
+    net["ConnectivityManager<br/>default network callback"]
+    locks["Partial wake lock while connected<br/>Wi-Fi locks only while playing"]
+    ui -->|"startForegroundService(host, port, limit)"| svc
+    ui -->|"stopService, Retry now, new limit"| svc
+    svc -->|"state updates on main thread"| ui
     svc --> sp
     svc --> notif
     svc --> locks
-    notif -->|"Disconnect"| svc
-    sp -->|"status text"| svc
+    notif -->|"Retry now, Disconnect"| svc
+    net -->|"joined a network"| svc
+    sp -->|"Connecting, Playing, Waiting"| svc
 ```
 
-- **`MainActivity`** checks the IP and port and saves them for next time
-  (SharedPreferences). It starts or stops the service, and shows the
-  service's status while it's on screen. On Android 13+ it asks for
-  notification permission; without it the Disconnect notification is
-  hidden.
+- **`MainActivity`** checks the IP and port and saves them, along with the
+  retry limit, for next time (SharedPreferences). It starts or stops the
+  service and passes on **Retry now** and limit changes. While on screen it
+  shows the service's state, and redraws the countdown on each whole
+  second. On Android 13+ it asks for notification permission; without it
+  the notification and its buttons are hidden.
 - **`PlayerService`** is a `mediaPlayback` foreground service. Android keeps
   it running with the screen off or the app closed, and it shows an ongoing
-  notification. While connected it holds a partial wake lock and Wi-Fi locks,
-  so the CPU and radio don't drop into power saving and cause stutter. A
-  generation counter discards late status updates from a player that was
-  already stopped.
-- **`StreamPlayer`** does the networking and playback on one thread at
-  `THREAD_PRIORITY_URGENT_AUDIO`. It turns errors into readable status lines
-  such as *nothing is listening on …* or *no answer from …*.
+  notification.
+  - While connected it holds a partial wake lock, so tries happen on time.
+  - Only while audio plays does it also hold Wi-Fi locks, so the radio
+    doesn't drop into power saving and cause stutter.
+  - It listens for default-network changes and turns *joined a network*
+    into **Retry now**.
+  - In the *Waiting* state, the notification uses Android's built-in
+    countdown timer, so it doesn't need updating every second.
+  - A generation counter discards late updates from a player that was
+    already stopped.
+- **`StreamPlayer`** does the networking, playback and backoff on one thread
+  at `THREAD_PRIORITY_URGENT_AUDIO`. It reports *Connecting*, *Playing* or
+  *Waiting*. A *Waiting* report carries the reason in readable words, such
+  as *nothing is listening on port 4010* or *the PC is not on the network*,
+  plus the time of the next try.
 - The app needs no AndroidX or other libraries; it uses only the Android
   framework and the Kotlin standard library. It needs Android 8.0 or later
   (`minSdk` 26) and targets API 35.
@@ -444,13 +518,16 @@ directly with `adb` or a file manager without setting up a release keystore.
 │       └── net.rs                wire header, broadcaster, per-client writer threads
 └── android/                      Android app (Kotlin)
     ├── build.gradle.kts, settings.gradle.kts, gradlew
-    └── app/src/main/
-        ├── AndroidManifest.xml
-        ├── java/dev/audiosink/
-        │   ├── MainActivity.kt   the IP/port screen
-        │   ├── PlayerService.kt  foreground service, notification, wake and Wi-Fi locks
-        │   └── StreamPlayer.kt   socket, header parsing, AudioTrack playback, reconnects
-        └── res/                  layout, strings, themes, icons
+    └── app/src/
+        ├── main/
+        │   ├── AndroidManifest.xml
+        │   ├── java/dev/audiosink/
+        │   │   ├── MainActivity.kt   the IP/port screen and Retry section
+        │   │   ├── PlayerService.kt  foreground service, notification, locks, network watch
+        │   │   └── StreamPlayer.kt   socket, header parsing, AudioTrack playback, backoff
+        │   └── res/                  layout, strings, themes, icons
+        └── test/java/dev/audiosink/
+            └── RetryDelayTest.kt     backoff schedule
 ```
 
 ### Main dependencies
