@@ -1,0 +1,14 @@
+# Build outputs collected by the Makefile
+/dist/
+
+# Rust
+/server/target/
+
+# Android / Gradle
+/android/.gradle/
+/android/.kotlin/
+/android/build/
+/android/app/build/
+/android/local.properties
+/android/.idea/
+*.iml
