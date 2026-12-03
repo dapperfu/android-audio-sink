@@ -108,7 +108,7 @@ $(SDKMANAGER):
 
 # --- Housekeeping -------------------------------------------------------------
 deps:
-	sudo apt-get install -y build-essential pkg-config libpulse-dev curl unzip openjdk-17-jdk-headless adb
+	sudo apt-get install -y build-essential cmake pkg-config libpulse-dev curl unzip openjdk-17-jdk-headless adb
 	@command -v $(CARGO) >/dev/null || echo "Rust is not installed: see https://rustup.rs (or: sudo apt install cargo)"
 
 # Leaves the Android SDK in $(ANDROID_HOME) and Gradle's cache in ~/.gradle.
