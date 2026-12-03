@@ -4,6 +4,7 @@
 //! Runs in the foreground; Ctrl+C removes the sink and restores the previous
 //! default output.
 
+mod codec;
 mod net;
 mod sink;
 
@@ -11,10 +12,11 @@ use std::net::{IpAddr, SocketAddr, TcpListener};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use clap::Parser;
-use log::{error, info};
+use log::{error, info, warn};
 
+use crate::codec::{Codec, Settings};
 use crate::net::{Broadcaster, StreamFormat};
 use crate::sink::{Capture, VirtualSink};
 
@@ -58,6 +60,19 @@ struct Args {
     /// Leave the current default output alone instead of switching to the new sink
     #[arg(long)]
     no_default: bool,
+
+    /// Codecs to stream in, best first. Each phone gets the first one it can decode
+    #[arg(long, value_delimiter = ',', default_value = codec::DEFAULT_ORDER)]
+    codec: Vec<Codec>,
+
+    /// Opus bitrate in kbit/s
+    #[arg(long, default_value_t = 128, value_parser = clap::value_parser!(u32).range(16..=510))]
+    opus_bitrate: u32,
+
+    /// MP3 bitrate in kbit/s; at 32 kHz and up one of 32, 40, 48, 56, 64, 80, 96, 112, 128, 160,
+    /// 192, 224, 256 or 320
+    #[arg(long, default_value_t = 192)]
+    mp3_bitrate: u32,
 }
 
 fn main() {
@@ -106,10 +121,17 @@ fn run(args: Args) -> Result<()> {
         args.block_ms,
     )?;
 
-    let broadcaster = Broadcaster::new(format, (args.max_queue_ms / args.block_ms) as usize);
+    let settings = Settings {
+        opus_kbps: args.opus_bitrate,
+        mp3_kbps: args.mp3_bitrate,
+        block_frames: capture.block_bytes() / (2 * usize::from(format.channels)),
+    };
+    let codecs = usable_codecs(&args.codec, &format, &settings)?;
+
+    let broadcaster = Broadcaster::new(format, codecs.clone(), settings, args.max_queue_ms);
     broadcaster.accept_on(listener)?;
 
-    print_banner(&args, &sink);
+    print_banner(&args, &sink, &codecs, &settings);
 
     // The monitor delivers audio continuously, silence included, so this
     // loop wakes every block and notices Ctrl+C promptly.
@@ -126,7 +148,38 @@ fn run(args: Args) -> Result<()> {
     Ok(())
 }
 
-fn print_banner(args: &Args, sink: &VirtualSink) {
+/// The `--codec` list without repeats and without codecs that can't carry
+/// this format, which are reported.
+fn usable_codecs(
+    wanted: &[Codec],
+    format: &StreamFormat,
+    settings: &Settings,
+) -> Result<Vec<Codec>> {
+    let mut usable = Vec::new();
+    for &codec in wanted {
+        if usable.contains(&codec) {
+            continue;
+        }
+        match codec::check(codec, format, settings) {
+            Ok(()) => usable.push(codec),
+            Err(e) => warn!("Not offering {codec}: {e:#}"),
+        }
+    }
+    if usable.is_empty() {
+        bail!("none of the codecs in --codec can carry this audio format");
+    }
+    Ok(usable)
+}
+
+fn print_banner(args: &Args, sink: &VirtualSink, codecs: &[Codec], settings: &Settings) {
+    let format = StreamFormat {
+        rate: args.rate,
+        channels: args.channels,
+    };
+    let codecs: Vec<_> = codecs
+        .iter()
+        .map(|&c| codec::describe(c, &format, settings))
+        .collect();
     println!();
     println!("Android Audio Sink is running.");
     println!(
@@ -139,8 +192,12 @@ fn print_banner(args: &Args, sink: &VirtualSink) {
         }
     );
     println!(
-        "  Audio format:  {} Hz, {} channel(s), 16-bit PCM",
+        "  Audio format:  {} Hz, {} channel(s)",
         args.rate, args.channels
+    );
+    println!(
+        "  Codecs:        {} (first one the phone can decode)",
+        codecs.join(", ")
     );
     println!(
         "  In the Android app, enter one of these addresses and port {}:",
