@@ -7,6 +7,7 @@
 #   make android     build only the APK (installs the Android SDK on first use)
 #   make run         build and run the server in the foreground (ARGS="--port 4010")
 #   make install-apk install the APK on a phone connected over adb
+#   make test        run the server and Android unit tests
 #   make deps        install the Debian/Ubuntu/Mint build packages (uses sudo)
 
 SHELL := /bin/bash
@@ -43,7 +44,7 @@ SDK_BUILD_TOOLS := $(ANDROID_HOME)/build-tools/$(ANDROID_BUILD_TOOLS)/aapt2
 
 GRADLE := cd android && ./gradlew --no-daemon --console=plain
 
-.PHONY: all server android run test install-apk android-sdk check-java deps clean
+.PHONY: all server android run test test-server test-android install-apk android-sdk check-java deps clean
 
 all: server android
 	@echo
@@ -60,8 +61,13 @@ server:
 run: server
 	./$(SERVER_BIN) $(ARGS)
 
-test:
+test: test-server test-android
+
+test-server:
 	$(CARGO) test --locked --manifest-path server/Cargo.toml
+
+test-android: check-java android-sdk
+	$(GRADLE) testDebugUnitTest
 
 # --- Android app --------------------------------------------------------------
 android: check-java android-sdk
