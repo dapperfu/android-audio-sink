@@ -1,9 +1,15 @@
-//! The virtual output device.
+//! The virtual devices: the output the phone plays, and the input its
+//! microphone feeds.
 //!
-//! The sink is a PulseAudio `module-null-sink`. Linux Mint 22 runs PipeWire,
+//! The output is a PulseAudio `module-null-sink`. Linux Mint 22 runs PipeWire,
 //! whose `pipewire-pulse` server implements the same module, so this works on
 //! both sound servers. Whatever applications play into the sink is read back
 //! from its `.monitor` source.
+//!
+//! The input is a `module-remap-source` on the monitor of a second null sink,
+//! the feed. Audio played into the feed comes out of the source, which
+//! applications see as a microphone. Both sound servers implement this module
+//! too.
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -21,7 +27,7 @@ use pulse::proplist::{Proplist, properties};
 use pulse::sample::{Format, Spec};
 use pulse::stream::Direction;
 
-const APP_NAME: &str = "Android Audio Sink";
+pub const APP_NAME: &str = "Android Audio Sink";
 
 /// A control connection to the sound server, driven synchronously.
 struct Control {
@@ -81,21 +87,22 @@ impl Control {
         }
     }
 
-    /// Indexes of loaded `module-null-sink` instances whose sink is `sink_name`.
-    fn null_sink_modules(&mut self, sink_name: &str) -> Result<Vec<u32>> {
-        let wanted = format!("sink_name={sink_name}");
+    /// Indexes of loaded `module` instances that were given `argument`, for
+    /// example `sink_name=android_audio_sink`.
+    fn modules(&mut self, module: &str, argument: &str) -> Result<Vec<u32>> {
+        let (module, argument) = (module.to_owned(), argument.to_owned());
         let found = Rc::new(RefCell::new(Vec::new()));
         let op = {
             let found = Rc::clone(&found);
             self.context.introspect().get_module_info_list(move |item| {
-                if let ListResult::Item(module) = item {
-                    let is_null_sink = module.name.as_deref() == Some("module-null-sink");
-                    let is_ours = module
+                if let ListResult::Item(info) = item {
+                    let is_module = info.name.as_deref() == Some(module.as_str());
+                    let is_ours = info
                         .argument
                         .as_deref()
-                        .is_some_and(|args| args.split_whitespace().any(|arg| arg == wanted));
-                    if is_null_sink && is_ours {
-                        found.borrow_mut().push(module.index);
+                        .is_some_and(|args| args.split_whitespace().any(|arg| arg == argument));
+                    if is_module && is_ours {
+                        found.borrow_mut().push(info.index);
                     }
                 }
             })
@@ -192,7 +199,7 @@ impl VirtualSink {
         channels: u8,
         make_default: bool,
     ) -> Result<Self> {
-        check_sink_name(name)?;
+        check_device_name(name)?;
         let mut control = Control::connect()?;
 
         // After a crash the default can still name our old sink. The output
@@ -205,7 +212,7 @@ impl VirtualSink {
         };
 
         // A crashed or killed earlier run can leave its sink behind.
-        for stale in control.null_sink_modules(name)? {
+        for stale in control.modules("module-null-sink", &format!("sink_name={name}"))? {
             warn!("Removing the \"{name}\" sink left over from an earlier run");
             control.unload_module(stale)?;
         }
@@ -269,6 +276,77 @@ impl Drop for VirtualSink {
             Err(e) => warn!("Could not remove the \"{}\" sink: {e:#}", self.name),
         }
     }
+}
+
+/// A microphone input that exists for as long as this value lives: a source
+/// that carries whatever is played into its feed sink. With nothing playing,
+/// it carries silence, so applications can keep it selected.
+pub struct VirtualSource {
+    control: Control,
+    feed_module: u32,
+    source_module: u32,
+    name: String,
+}
+
+impl VirtualSource {
+    pub fn create(name: &str, description: &str, rate: u32, channels: u8) -> Result<Self> {
+        check_device_name(name)?;
+        let feed = feed_sink_name(name);
+        let mut control = Control::connect()?;
+
+        // A crashed or killed earlier run can leave both modules behind. The
+        // source reads from the feed, so it goes first.
+        for stale in control.modules("module-remap-source", &format!("source_name={name}"))? {
+            warn!("Removing the \"{name}\" source left over from an earlier run");
+            control.unload_module(stale)?;
+        }
+        for stale in control.modules("module-null-sink", &format!("sink_name={feed}"))? {
+            warn!("Removing the \"{feed}\" sink left over from an earlier run");
+            control.unload_module(stale)?;
+        }
+
+        let feed_args = null_sink_args(&feed, &format!("{description} feed"), rate, channels);
+        let feed_module = control
+            .load_module("module-null-sink", &feed_args)
+            .context("creating the microphone's feed sink")?;
+        let source_args = remap_source_args(name, description, &feed, channels);
+        let source_module = match control.load_module("module-remap-source", &source_args) {
+            Ok(index) => index,
+            Err(e) => {
+                let _ = control.unload_module(feed_module);
+                return Err(e.context("creating the microphone source"));
+            }
+        };
+        Ok(Self {
+            control,
+            feed_module,
+            source_module,
+            name: name.to_owned(),
+        })
+    }
+
+    /// The sink to play the phone's microphone into.
+    pub fn feed_sink(&self) -> String {
+        feed_sink_name(&self.name)
+    }
+}
+
+impl Drop for VirtualSource {
+    fn drop(&mut self) {
+        for (module, what) in [
+            (self.source_module, "source"),
+            (self.feed_module, "feed sink"),
+        ] {
+            if let Err(e) = self.control.unload_module(module) {
+                warn!("Could not remove the \"{}\" {what}: {e:#}", self.name);
+            }
+        }
+        info!("Removed the \"{}\" source", self.name);
+    }
+}
+
+fn feed_sink_name(source_name: &str) -> String {
+    format!("{source_name}_feed")
 }
 
 /// Remembers the default output we replaced, in `$XDG_RUNTIME_DIR`, so a run
@@ -364,27 +442,44 @@ impl Capture {
     }
 }
 
-fn check_sink_name(name: &str) -> Result<()> {
+fn check_device_name(name: &str) -> Result<()> {
     let valid = !name.is_empty()
         && name
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'));
     if !valid {
-        bail!("sink name {name:?} may only contain letters, digits, '_', '-' and '.'");
+        bail!("device name {name:?} may only contain letters, digits, '_', '-' and '.'");
     }
     Ok(())
+}
+
+/// A description without the characters that would break the module
+/// arguments' quoting.
+fn quotable(description: &str) -> String {
+    description
+        .chars()
+        .filter(|c| !matches!(c, '\'' | '"' | '\\'))
+        .collect()
 }
 
 /// Module arguments for `module-null-sink`. The quoting form is the one both
 /// PulseAudio and pipewire-pulse parse correctly for descriptions with spaces.
 fn null_sink_args(name: &str, description: &str, rate: u32, channels: u8) -> String {
-    let description: String = description
-        .chars()
-        .filter(|c| !matches!(c, '\'' | '"' | '\\'))
-        .collect();
+    let description = quotable(description);
     format!(
         "sink_name={name} rate={rate} channels={channels} \
          sink_properties='device.description=\"{description}\"'"
+    )
+}
+
+/// Module arguments for a `module-remap-source` that carries the monitor of
+/// `feed` unchanged, quoted like [`null_sink_args`].
+fn remap_source_args(name: &str, description: &str, feed: &str, channels: u8) -> String {
+    let description = quotable(description);
+    format!(
+        "source_name={name} master={feed}.monitor channels={channels} \
+         source_properties='device.description=\"{description}\" \
+         device.icon_name=\"audio-input-microphone\"'"
     )
 }
 
@@ -393,11 +488,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sink_names_are_restricted() {
-        assert!(check_sink_name("android_audio_sink").is_ok());
-        assert!(check_sink_name("").is_err());
-        assert!(check_sink_name("has space").is_err());
-        assert!(check_sink_name("quote'").is_err());
+    fn device_names_are_restricted() {
+        assert!(check_device_name("android_audio_sink").is_ok());
+        assert!(check_device_name("").is_err());
+        assert!(check_device_name("has space").is_err());
+        assert!(check_device_name("quote'").is_err());
     }
 
     #[test]
@@ -405,6 +500,17 @@ mod tests {
         assert_eq!(
             null_sink_args("s", "My \"Phone's\" Sink", 48000, 2),
             "sink_name=s rate=48000 channels=2 sink_properties='device.description=\"My Phones Sink\"'"
+        );
+    }
+
+    #[test]
+    fn source_reads_the_feed_monitor() {
+        assert_eq!(feed_sink_name("mic"), "mic_feed");
+        assert_eq!(
+            remap_source_args("mic", "Phone \"Mic\"", "mic_feed", 1),
+            "source_name=mic master=mic_feed.monitor channels=1 \
+             source_properties='device.description=\"Phone Mic\" \
+             device.icon_name=\"audio-input-microphone\"'"
         );
     }
 }
