@@ -56,6 +56,19 @@ object CodecSupport {
         }
     }
 
+    /**
+     * The names of this phone's encoders for [codec], hardware ones first,
+     * for sending the microphone. Android has an Opus encoder from Android
+     * 10. PCM needs none.
+     */
+    fun encoders(codec: Codec): List<String> {
+        val mime = codec.mime ?: return emptyList()
+        return MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos
+            .filter { info -> info.isEncoder && !isAlias(info) && info.supportedTypes.any { it.equals(mime, ignoreCase = true) } }
+            .sortedByDescending { isHardware(it) }
+            .map { it.name }
+    }
+
     private fun isHardware(info: MediaCodecInfo) =
         Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && info.isHardwareAccelerated
 
