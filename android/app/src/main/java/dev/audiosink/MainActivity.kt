@@ -6,18 +6,31 @@ import android.app.Activity
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
+import android.view.View
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
+import android.widget.AdapterView
+import android.widget.ArrayAdapter
 import android.widget.Button
 import android.widget.EditText
+import android.widget.Spinner
 import android.widget.TextView
+import dev.audiosink.StreamPlayer.State
 
 class MainActivity : Activity() {
     private lateinit var hostInput: EditText
     private lateinit var portInput: EditText
     private lateinit var connectButton: Button
     private lateinit var statusText: TextView
+    private lateinit var retryLimit: Spinner
+    private lateinit var retryStatus: TextView
+    private lateinit var retryNowButton: Button
     private val prefs by lazy { getSharedPreferences("connection", MODE_PRIVATE) }
+    private val handler = Handler(Looper.getMainLooper())
+    private val tick = Runnable { render() }
 
     @SuppressLint("SetTextI18n") // A port number is not locale-formatted.
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -27,6 +40,9 @@ class MainActivity : Activity() {
         portInput = findViewById(R.id.port)
         connectButton = findViewById(R.id.connect)
         statusText = findViewById(R.id.status)
+        retryLimit = findViewById(R.id.retry_limit)
+        retryStatus = findViewById(R.id.retry_status)
+        retryNowButton = findViewById(R.id.retry_now)
 
         if (savedInstanceState == null) {
             hostInput.setText(prefs.getString(KEY_HOST, ""))
@@ -38,6 +54,8 @@ class MainActivity : Activity() {
         portInput.setOnEditorActionListener { _, actionId, _ ->
             (actionId == EditorInfo.IME_ACTION_GO).also { if (it) connect() }
         }
+        retryNowButton.setOnClickListener { PlayerService.retryNow(this) }
+        setUpRetryLimit()
         requestNotificationPermission()
     }
 
@@ -49,8 +67,33 @@ class MainActivity : Activity() {
 
     override fun onStop() {
         PlayerService.listener = null
+        handler.removeCallbacks(tick)
         super.onStop()
     }
+
+    private fun setUpRetryLimit() {
+        val choices = StreamPlayer.MAX_RETRY_DELAY_CHOICES_MS
+        ArrayAdapter.createFromResource(this, R.array.retry_limit_labels, android.R.layout.simple_spinner_item)
+            .also { it.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item) }
+            .let { retryLimit.adapter = it }
+        val saved = maxRetryDelayMs()
+        retryLimit.setSelection(choices.indexOf(saved).coerceAtLeast(0))
+        retryLimit.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+            override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
+                val ms = choices[position]
+                if (ms == maxRetryDelayMs()) return
+                prefs.edit().putLong(KEY_MAX_RETRY_DELAY_MS, ms).apply()
+                if (PlayerService.isActive) PlayerService.setMaxRetryDelay(this@MainActivity, ms)
+            }
+
+            override fun onNothingSelected(parent: AdapterView<*>?) = Unit
+        }
+    }
+
+    private fun maxRetryDelayMs(): Long =
+        prefs.getLong(KEY_MAX_RETRY_DELAY_MS, StreamPlayer.DEFAULT_MAX_RETRY_DELAY_MS)
+            .takeIf { it in StreamPlayer.MAX_RETRY_DELAY_CHOICES_MS }
+            ?: StreamPlayer.DEFAULT_MAX_RETRY_DELAY_MS
 
     private fun connect() {
         val host = hostInput.text.toString().trim()
@@ -66,16 +109,41 @@ class MainActivity : Activity() {
         prefs.edit().putString(KEY_HOST, host).putInt(KEY_PORT, port).apply()
         getSystemService(InputMethodManager::class.java)
             .hideSoftInputFromWindow(portInput.windowToken, 0)
-        PlayerService.start(this, host, port)
+        PlayerService.start(this, host, port, maxRetryDelayMs())
     }
 
     private fun render() {
+        handler.removeCallbacks(tick)
         val active = PlayerService.isActive
+        val state = PlayerService.currentState
         connectButton.setText(if (active) R.string.disconnect else R.string.connect)
         hostInput.isEnabled = !active
         portInput.isEnabled = !active
-        statusText.text = PlayerService.currentStatus.ifEmpty { getString(R.string.status_idle) }
+        statusText.text = PlayerService.statusText(this)
+
+        retryStatus.text = when (state) {
+            null -> getString(R.string.retry_status_idle)
+            is State.Playing -> getString(R.string.retry_status_connected)
+            is State.Connecting -> getString(R.string.retry_status_trying, state.attempt)
+            is State.Waiting -> {
+                val remainingMs = (state.retryAt - SystemClock.elapsedRealtime()).coerceAtLeast(0)
+                // Redraw on the next whole second so the countdown ticks evenly;
+                // at zero, the player is about to report its next try.
+                handler.postDelayed(tick, if (remainingMs > 0) remainingMs % 1000 + 1 else 250)
+                resources.getQuantityString(
+                    R.plurals.retry_status_waiting,
+                    state.failures,
+                    state.failures,
+                    formatSeconds((remainingMs + 999) / 1000),
+                )
+            }
+        }
+        retryNowButton.isEnabled = state is State.Waiting
     }
+
+    private fun formatSeconds(seconds: Long): String =
+        if (seconds < 60) getString(R.string.duration_seconds, seconds)
+        else getString(R.string.duration_minutes_seconds, seconds / 60, seconds % 60)
 
     /** Android 13+ hides the playback notification (with its Disconnect button) without this. */
     private fun requestNotificationPermission() {
@@ -89,6 +157,7 @@ class MainActivity : Activity() {
     private companion object {
         const val KEY_HOST = "host"
         const val KEY_PORT = "port"
+        const val KEY_MAX_RETRY_DELAY_MS = "max_retry_delay_ms"
         const val DEFAULT_PORT = 4010
     }
 }

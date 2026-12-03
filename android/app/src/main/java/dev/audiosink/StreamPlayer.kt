@@ -4,22 +4,33 @@ import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioTrack
 import android.os.Process
+import android.os.SystemClock
 import java.io.BufferedInputStream
 import java.io.DataInputStream
 import java.io.EOFException
 import java.io.IOException
 import java.net.ConnectException
 import java.net.InetSocketAddress
+import java.net.NoRouteToHostException
 import java.net.ProtocolException
 import java.net.Socket
 import java.net.SocketTimeoutException
 import java.net.UnknownHostException
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.withLock
+import kotlin.random.Random
 
 /**
  * Connects to the Linux server and plays its stream on a background thread
- * until [stop] is called, reconnecting whenever the connection drops.
+ * until [stop] is called.
+ *
+ * While the server can't be reached (not running yet, or the PC is away from
+ * home) it keeps trying for as long as it runs. The wait doubles after each
+ * failed try (2 s, 4 s, 8 s, …) up to a limit, so waiting for hours costs one
+ * connection attempt per limit and doesn't flood the network.
  *
  * Wire format (see server/src/net.rs): a 16-byte little-endian header
  * ("AASK", version, channels, sample rate, bits per sample, reserved),
@@ -28,49 +39,109 @@ import java.nio.ByteOrder
 class StreamPlayer(
     private val host: String,
     private val port: Int,
-    private val onStatus: (String) -> Unit,
+    initialMaxRetryDelayMs: Long,
+    private val onState: (State) -> Unit,
 ) {
+    sealed interface State {
+        /** Try number [attempt], counting from the last successful connection. */
+        data class Connecting(val attempt: Int) : State
+
+        data class Playing(val rate: Int, val channels: Int) : State
+
+        /**
+         * [failures] tries in a row have failed, the last because of [reason].
+         * The next starts at [retryAt], in [SystemClock.elapsedRealtime] time.
+         */
+        data class Waiting(val reason: String, val failures: Int, val retryAt: Long) : State
+    }
+
     @Volatile private var stopped = false
     @Volatile private var socket: Socket? = null
     private val thread = Thread(::run, "StreamPlayer")
+
+    /** Failed tries since the last successful connection. Player thread only. */
+    private var failures = 0
+
+    // Guards the two fields below; signalled to cut a wait short.
+    private val lock = ReentrantLock()
+    private val wake = lock.newCondition()
+    private var retryRequested = false
+    private var maxRetryDelayMs = initialMaxRetryDelayMs
 
     fun start() = thread.start()
 
     /** Returns immediately; the thread closes the socket and audio track itself. */
     fun stop() {
         stopped = true
-        thread.interrupt()
+        lock.withLock { wake.signalAll() }
         try {
             socket?.close()
         } catch (_: IOException) {
         }
     }
 
-    private fun report(status: String) {
-        if (!stopped) onStatus(status)
+    /** Ends the current wait and tries right away. */
+    fun retryNow() = lock.withLock {
+        retryRequested = true
+        wake.signalAll()
+    }
+
+    /** Sets the longest wait between tries. The current wait is shortened to match. */
+    fun setMaxRetryDelay(ms: Long) = lock.withLock {
+        maxRetryDelayMs = ms
+        wake.signalAll()
+    }
+
+    private fun report(state: State) {
+        if (!stopped) onState(state)
     }
 
     private fun run() {
         Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
-        report("Connecting to $host:$port…")
         while (!stopped) {
-            try {
+            report(State.Connecting(failures + 1))
+            val reason = try {
                 playOneConnection()
+                continue // Only returns once stopped.
             } catch (e: Exception) {
-                report("Not connected: ${describe(e)}. Retrying…")
+                describe(e)
             }
-            try {
-                Thread.sleep(RETRY_DELAY_MS)
-            } catch (_: InterruptedException) {
-                return
+            if (stopped) break
+            failures++
+            waitBeforeRetry(reason)
+        }
+    }
+
+    private fun waitBeforeRetry(reason: String) {
+        val waitStarted = SystemClock.elapsedRealtime()
+        // A little jitter so several phones don't retry in lockstep.
+        val jitter = Random.nextDouble(0.9, 1.1)
+        lock.withLock {
+            var reportedRetryAt = -1L
+            while (!stopped && !retryRequested) {
+                val retryAt = waitStarted + (retryDelayMs(failures, maxRetryDelayMs) * jitter).toLong()
+                if (retryAt != reportedRetryAt) {
+                    report(State.Waiting(reason, failures, retryAt))
+                    reportedRetryAt = retryAt
+                }
+                val remaining = retryAt - SystemClock.elapsedRealtime()
+                if (remaining <= 0) break
+                wake.await(remaining, TimeUnit.MILLISECONDS)
             }
+            retryRequested = false
         }
     }
 
     private fun describe(e: Exception): String = when (e) {
-        is ConnectException -> "nothing is listening on $host:$port; is the server running?"
-        is SocketTimeoutException -> if (socket?.isConnected == true) "the server stopped sending audio" else "no answer from $host"
-        is UnknownHostException -> "unknown host $host"
+        is ConnectException ->
+            if (e.message.orEmpty().contains("refused", ignoreCase = true)) {
+                "nothing is listening on port $port; is the server running?"
+            } else {
+                "unreachable"
+            }
+        is NoRouteToHostException -> "the PC is not on the network"
+        is SocketTimeoutException -> if (socket?.isConnected == true) "the server stopped sending audio" else "no answer"
+        is UnknownHostException -> "unknown host name"
         is EOFException -> "the server closed the connection"
         else -> e.message ?: e.javaClass.simpleName
     }
@@ -87,8 +158,8 @@ class StreamPlayer(
             s.soTimeout = READ_TIMEOUT_MS
             val input = DataInputStream(BufferedInputStream(s.getInputStream(), SOCKET_BUFFER_BYTES))
             val format = readHeader(input)
-            val layout = if (format.channels == 1) "mono" else "stereo"
-            report("Playing from $host:$port (${format.rate} Hz $layout)")
+            failures = 0
+            report(State.Playing(format.rate, format.channels))
             play(input, format)
         }
     }
@@ -180,26 +251,37 @@ class StreamPlayer(
         }
     }
 
-    private companion object {
-        val MAGIC = "AASK".toByteArray(Charsets.US_ASCII)
-        const val PROTOCOL_VERSION = 1
-        const val HEADER_BYTES = 16
+    companion object {
+        /** Choices for the longest wait between tries, and the default. */
+        val MAX_RETRY_DELAY_CHOICES_MS = longArrayOf(10_000, 30_000, 60_000, 300_000)
+        const val DEFAULT_MAX_RETRY_DELAY_MS = 30_000L
 
-        const val CONNECT_TIMEOUT_MS = 5_000
-        const val READ_TIMEOUT_MS = 5_000
-        const val RETRY_DELAY_MS = 2_000L
-        const val SOCKET_BUFFER_BYTES = 64 * 1024
+        private const val FIRST_RETRY_DELAY_MS = 2_000L
+
+        /** Wait after [failures] failed tries in a row: 2 s, 4 s, 8 s, … capped at [maxMs]. */
+        internal fun retryDelayMs(failures: Int, maxMs: Long): Long {
+            val doublings = (failures - 1).coerceIn(0, 20)
+            return minOf(FIRST_RETRY_DELAY_MS shl doublings, maxMs)
+        }
+
+        private val MAGIC = "AASK".toByteArray(Charsets.US_ASCII)
+        private const val PROTOCOL_VERSION = 1
+        private const val HEADER_BYTES = 16
+
+        private const val CONNECT_TIMEOUT_MS = 5_000
+        private const val READ_TIMEOUT_MS = 5_000
+        private const val SOCKET_BUFFER_BYTES = 64 * 1024
 
         /** Audio handed to the AudioTrack per write. */
-        const val BLOCK_MS = 10
+        private const val BLOCK_MS = 10
 
         /** Size of the AudioTrack buffer, which absorbs network jitter. */
-        const val TRACK_BUFFER_MS = 80
+        private const val TRACK_BUFFER_MS = 80
 
         /** When more than this is waiting in the socket, skip ahead... */
-        const val MAX_BACKLOG_MS = 200
+        private const val MAX_BACKLOG_MS = 200
 
         /** ...leaving this much. */
-        const val KEPT_BACKLOG_MS = 40
+        private const val KEPT_BACKLOG_MS = 40
     }
 }

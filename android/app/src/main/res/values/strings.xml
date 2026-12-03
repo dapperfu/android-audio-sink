@@ -6,9 +6,34 @@
     <string name="port_hint">Port</string>
     <string name="connect">Connect</string>
     <string name="disconnect">Disconnect</string>
-    <string name="status_idle">Not connected</string>
-    <string name="status_connecting">Connecting to %1$s:%2$d…</string>
     <string name="error_host">Enter the IP address shown by the Linux server</string>
     <string name="error_port">Enter a port from 1 to 65535</string>
     <string name="notification_channel">Playback</string>
+
+    <string name="status_idle">Not connected</string>
+    <string name="status_connecting">Connecting to %1$s:%2$d…</string>
+    <string name="status_playing">Playing from %1$s:%2$d (%3$d Hz %4$s)</string>
+    <string name="status_waiting">Waiting for %1$s:%2$d (%3$s)</string>
+    <string name="mono">mono</string>
+    <string name="stereo">stereo</string>
+
+    <string name="retry_title">Retry</string>
+    <string name="retry_explanation">While connected, the app keeps looking for the server until it shows up, for example when the PC comes home or the server is started. After a failed try it waits 2 s, then twice as long after each further failure, up to the limit below. It also tries straight away when the phone joins a network.</string>
+    <string name="retry_limit_label">Longest wait</string>
+    <string-array name="retry_limit_labels">
+        <item>10 seconds</item>
+        <item>30 seconds</item>
+        <item>1 minute</item>
+        <item>5 minutes</item>
+    </string-array>
+    <string name="retry_status_idle">Tap Connect to start.</string>
+    <string name="retry_status_connected">Connected.</string>
+    <string name="retry_status_trying">Trying now (try %1$d)…</string>
+    <plurals name="retry_status_waiting">
+        <item quantity="one">%1$d try failed. Next try in %2$s.</item>
+        <item quantity="other">%1$d tries failed in a row. Next try in %2$s.</item>
+    </plurals>
+    <string name="retry_now">Retry now</string>
+    <string name="duration_seconds">%1$d s</string>
+    <string name="duration_minutes_seconds">%1$d min %2$d s</string>
 </resources>
