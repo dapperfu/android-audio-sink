@@ -9,12 +9,15 @@ The project has two parts:
   output. Everything played into it is compressed and streamed to
   connected phones: Opus at 128 kbit/s instead of 1.5 Mbit/s of raw PCM,
   falling back to MP3, FLAC or PCM for a phone that can't decode it.
-  Ctrl+C removes the device and switches back to the previous output.
+  It also adds an input called **Android Microphone**, which carries the
+  phone's microphone while the app is open on the phone's screen.
+  Ctrl+C removes both devices and switches back to the previous output.
 - **Android app** (`android/`, Kotlin). One screen: an IP address field, a
   port field, a Connect button and a Retry section. Playback runs in a
   foreground service, so it continues with the screen off. After you tap
   Connect, the app keeps looking for the server until you tap Disconnect, so
-  it can wait for a laptop that isn't home yet.
+  it can wait for a laptop that isn't home yet. A Microphone switch sends
+  the phone's microphone to the PC while the app is on screen.
 
 `make` builds both.
 
@@ -31,6 +34,7 @@ The project has two parts:
 | **Listening from across the room** | Keep the phone next to you on the couch or bed while the PC plays video or music on the desk. It works anywhere the Wi-Fi reaches. |
 | **A phone wired to the house speakers** | Leave a spare phone plugged into the house speakers and a charger, and tap Connect once. While the laptop is away, the app waits and tries again at most every 30 s (adjustable). When you come home and start the server, the speakers start playing within that time, or immediately if you tap **Retry now**. See [Waiting for the PC](#waiting-for-the-pc-retry). |
 | **More than one room** | Several phones or tablets can connect to the same server at once, and each plays the same audio. |
+| **A microphone for a PC without one** | Turn on **Send the microphone to the PC** and choose *Android Microphone* as the input in the call or recording app. The phone's echo cancellation keeps the PC's sound, playing from its speaker, out of the microphone. See [Microphone](#microphone). |
 | **Temporary routing** | The device exists only while the server runs. Ctrl+C restores your previous output, so you can start and stop it at any time. |
 
 ### What it's not for
@@ -46,7 +50,11 @@ The project has two parts:
   network.
 - **Perfectly synchronised multi-room audio.** Each phone buffers on its
   own, so several phones in one room may sound slightly out of step.
-- **Phone → PC audio or microphones.** Audio goes one way only, PC to phone.
+- **Phone → PC audio other than the microphone.** Sound the phone itself
+  plays doesn't go to the PC.
+- **A microphone with the phone in your pocket.** Android lets the app use
+  the microphone only while it is on screen, so it stops when the screen
+  turns off or you switch apps. See [Microphone](#microphone).
 
 ---
 
@@ -64,6 +72,7 @@ Android Audio Sink is running.
   Output device: "Android Audio Sink" (now the default output)
   Audio format:  48000 Hz, 2 channel(s)
   Codecs:        Opus 128 kbit/s, MP3 192 kbit/s, FLAC (lossless), PCM 1536 kbit/s (first one the phone can decode)
+  Microphone:    "Android Microphone" input, from the phone while the app is on its screen
   In the Android app, enter one of these addresses and port 4010:
       192.168.1.23     (wlp0s20f3)
 Press Ctrl+C to stop.
@@ -137,6 +146,52 @@ looks it up again on every try.
 
 ---
 
+## Microphone
+
+The server adds an input device called **Android Microphone**. It shows up
+in Sound settings and in call and recording apps next to the PC's own
+microphones. While no phone is sending, it carries silence, so an app can
+keep it selected.
+
+To send the phone's microphone to it:
+
+1. Tap **Connect** as usual.
+2. Turn on **Send the microphone to the PC**. The first time, Android asks
+   whether Audio Sink may record audio; choose **While using the app**.
+3. On the PC, choose *Android Microphone* as the input, in Sound settings or
+   in the app that records.
+
+The status under the switch reads *Sending (Opus 64 kbit/s, 48000 Hz mono)*,
+and Android shows its microphone-in-use indicator.
+
+**Only while the app is on screen.** Android gives an app the microphone
+only while it is in the foreground, so the app stops sending as soon as it
+loses focus: you switch apps, go to the home screen, or the screen turns
+off. It starts again when you come back. Playback isn't affected and
+carries on in the background as before. For a long call, keep the app
+open, the phone on a charger, and the screen timeout long.
+
+**Echo.** The app records with Android's voice-call settings, which apply
+the phone's echo cancellation and noise suppression. That keeps the PC's
+sound, playing from the same phone's speaker, out of the microphone. With
+headphones on the phone there is no echo to begin with.
+
+**One phone at a time.** While one phone sends, the server turns the others
+away. Their status reads *the server refused: … is already sending its
+microphone*, and they keep trying until the first one stops.
+
+**Codecs.** Phones with Android 10 or later send Opus at 64 kbit/s (set it
+with `--mic-opus-bitrate`). Older phones have no Opus encoder and send PCM,
+768 kbit/s for 48 kHz mono.
+
+**Turning it off.** Start the server with `--no-mic` to leave the input out
+and turn away phones that offer their microphone.
+
+The server also adds an output called **Android Microphone feed**. That is
+how the phone's audio gets into the input; don't choose it as your output.
+
+---
+
 ## Building
 
 | Command            | What it does |
@@ -183,6 +238,12 @@ them except Rust):
                                    [default: opus,mp3,flac,pcm] [possible values: opus, mp3, flac, pcm]
     --opus-bitrate <OPUS_BITRATE>  Opus bitrate in kbit/s [default: 128]
     --mp3-bitrate <MP3_BITRATE>    MP3 bitrate in kbit/s [default: 192]
+    --no-mic                       Don't add the microphone input, and turn away phones that offer their microphone
+    --mic-name <MIC_NAME>          Internal name of the microphone source [default: android_microphone]
+    --mic-description <MIC_DESCRIPTION>
+                                   Name of the microphone shown in the sound settings [default: "Android Microphone"]
+    --mic-opus-bitrate <MIC_OPUS_BITRATE>
+                                   Opus bitrate the phone sends its microphone at, in kbit/s [default: 64]
 ```
 
 Set `RUST_LOG=debug` for more detailed logs.
@@ -251,7 +312,13 @@ sudo ufw allow from 192.168.1.50 to any port 4010 proto tcp
 | Audio stutters | Weak Wi-Fi signal. Move closer to the router, or use the 5 GHz band. The server log shows `is not keeping up` when it drops audio for a phone. Opus (the default) needs a tenth of the bandwidth of PCM; check the status line to see which codec the phone got. |
 | *The server refused: the phone can't decode any of the server's codecs* | The server's `--codec` list leaves out everything the phone can play. Add `pcm` to the list, which every phone can play. |
 | An old copy of the app plays, but the server logs *for an app version without codecs* | That app predates codecs and gets 1.5 Mbit/s PCM. Install the new APK. |
-| Server was killed with `kill -9` | Run it again. It removes the leftover device, and on exit it restores the output that was the default before the crash. |
+| Server was killed with `kill -9` | Run it again. It removes the leftover devices, and on exit it restores the output that was the default before the crash. |
+| Microphone: *the server doesn't take a microphone; update it* | The server predates microphones. Run the new server. |
+| Microphone: *… is already sending its microphone* | Another phone is sending. Turn its switch off or leave its app, and this one takes over within 10 s. |
+| Microphone: *the server was started with --no-mic* | Restart the server without `--no-mic`. |
+| Microphone says *Sending* but the PC hears nothing | The PC app isn't recording from *Android Microphone*; check its input setting, or `pavucontrol` → Recording. While the phone is in a call, Android may silence other apps' microphones. |
+| The microphone stops when the screen turns off | Android only lets the app record while it's on screen. Keep it open; see [Microphone](#microphone). |
+| An output called *Android Microphone feed* appeared | It carries the phone's microphone into the input. Leave it unselected. |
 
 ---
 
@@ -303,9 +370,12 @@ flowchart LR
    hardware one if the phone has it, feeds it the packets, and writes what
    comes out into an `AudioTrack`, from a thread running at audio priority.
 
+The microphone travels the other way, on a connection of its own; see
+[Microphone path](#microphone-path).
+
 Both ends rely on established libraries and platform APIs for the audio
 work: PulseAudio's module and client libraries, libopus, LAME and flacenc on
-Linux; `MediaCodec` and `AudioTrack` on Android.
+Linux; `MediaCodec`, `AudioTrack` and `AudioRecord` on Android.
 
 ### Server lifecycle
 
@@ -323,6 +393,8 @@ sequenceDiagram
     S->>S: save previous default in $XDG_RUNTIME_DIR
     S->>P: set default output to android_audio_sink
     S->>P: open record stream on android_audio_sink.monitor
+    S->>P: unload a microphone source and feed left by a crashed run
+    S->>P: load module-null-sink (the feed) and module-remap-source (the microphone)
     loop every 10 ms
         P-->>S: audio block
         S->>S: encode it once per codec in use
@@ -334,6 +406,7 @@ sequenceDiagram
     S->>P: restore previous default, if the sink is still the default
     S->>S: delete saved default file
     S->>P: unload module
+    S->>P: unload the microphone source, then its feed
 ```
 
 The server keeps the sink tied to its own lifetime:
@@ -346,7 +419,8 @@ The server keeps the sink tied to its own lifetime:
   previous default's name to
   `$XDG_RUNTIME_DIR/android_audio_sink.previous-default`. After a
   `kill -9`, the sink is still loaded and still the default, so the next run:
-  - recognises the leftover sink by its module arguments and unloads it;
+  - recognises the leftover sink, microphone source and feed by their
+    module arguments and unloads them;
   - reads the saved name;
   - restores that output when it exits.
 
@@ -434,9 +508,36 @@ format working:
 - **Old server, new app.** The old server ignores the hello and sends the
   version 1 header at once. The app sees version 1 and plays raw PCM.
 
-The layout is defined in [`server/src/net.rs`](server/src/net.rs) and
-parsed in [`Protocol.kt`](android/app/src/main/java/dev/audiosink/Protocol.kt),
-whose unit tests check it byte for byte.
+The phone sends its microphone on a second connection to the same port,
+whose hello starts with `AASM`:
+
+```
+microphone hello (phone → server)
+offset  0        4        6        7        8                12
+        +--------+--------+--------+--------+----------------+--------------------+
+        | "AASM" | version| chans  | count N| sample rate Hz | N × codec ID       |
+        |        | = 1    | = 1    |        | e.g. 48000     | e.g. Opus 1, PCM 0 |
+        +--------+--------+--------+--------+----------------+--------------------+
+
+reply (server → phone), then the phone sends packets
+offset  0        4        6        7    8              12       14     16
+        +--------+--------+--------+----+--------------+--------+------+-------------+
+        | "AASM" | version| codec  | 0  | bitrate      | reason | 0    | reason      |
+        |        | = 1    | or 255 |    | bit/s, 0=PCM | len L  |      | (L bytes)   |
+        +--------+--------+--------+----+--------------+--------+------+-------------+
+
+packet:  | length (4 bytes) | one Opus packet, or S16LE samples |
+```
+
+The server takes Opus if the phone offers it, otherwise PCM, and names the
+bitrate to encode at. Codec 255 turns the phone away, with the reason. A
+server from before microphones sees an unknown magic and hangs up; the app
+then shows *the server doesn't take a microphone; update it*.
+
+The layouts are defined in [`server/src/net.rs`](server/src/net.rs) and
+[`server/src/mic.rs`](server/src/mic.rs), and parsed in
+[`Protocol.kt`](android/app/src/main/java/dev/audiosink/Protocol.kt),
+whose unit tests check them byte for byte.
 
 ### Connection and reconnection
 
@@ -530,6 +631,52 @@ own crystal, and their rates differ by a few tens of parts per million. At
 Either way, the delay can't keep growing. A Wi-Fi stall is handled the same
 way: the backlog it leaves is skipped instead of played late.
 
+### Microphone path
+
+```mermaid
+flowchart LR
+    subgraph phone["Android phone, app on screen"]
+        rec["AudioRecord<br/>voice-call source, 48 kHz mono"]
+        enc["MediaCodec Opus encoder<br/>64 kbit/s, 20 ms packets"]
+        ms["MicStreamer<br/>its own TCP connection"]
+        rec --> enc --> ms
+    end
+    subgraph pc["Linux PC"]
+        mt["Microphone thread<br/>skips a backlog over 100 ms"]
+        dec["libopus decoder"]
+        pb["Playback stream<br/>at most 80 ms buffered"]
+        subgraph pw["PipeWire (pipewire-pulse)"]
+            feed["Android Microphone feed<br/>module-null-sink"]
+            src["Android Microphone<br/>module-remap-source<br/>on the feed's monitor"]
+        end
+        apps["Call and recording apps"]
+        mt --> dec --> pb --> feed --> src --> apps
+    end
+    ms -->|"TCP :4010<br/>AASM hello, then Opus packets"| mt
+```
+
+- **The input.** Client applications can only play into a sink, not into
+  a source. So the server loads a second null sink, the *feed*, and a
+  `module-remap-source` that carries the feed's monitor unchanged. Unlike a
+  monitor, which many apps hide, the remap-source is a regular input device
+  on both PulseAudio and PipeWire. The feed runs on its own clock, so the
+  input carries silence at the PC's rate while no phone is sending.
+- **Receiving.** The phone's connection gets its own thread. It decodes
+  each packet and plays it into the feed through a `libpulse-simple`
+  playback stream, which the sound server converts to the input's 48 kHz
+  mono if the phone recorded at another rate.
+- **Buffering.** The playback stream starts once it holds 40 ms and never
+  holds more than 80 ms; a write waits while it is full, so the delay can't
+  build up inside the sound server. Anything that arrives faster waits in
+  the thread's inbox. When more than 100 ms waits there, after a Wi-Fi stall
+  or with a phone clock that runs fast, the thread drops the oldest packets
+  down to 20 ms. With PipeWire 1.0, a packet reached a recording app 16 to
+  20 ms after it arrived, and a 500 ms stall was skipped at once. Add the
+  phone's recording buffer and one 20 ms packet for the phone's side.
+- **Leaving the screen.** The app closes the connection when it loses
+  focus. The server logs *stopped sending its microphone* and the input
+  goes back to silence.
+
 ### Android app
 
 ```mermaid
@@ -541,6 +688,8 @@ flowchart TB
     notif["Notification<br/>status, countdown, Retry now, Disconnect"]
     net["ConnectivityManager<br/>default network callback"]
     locks["Partial wake lock while connected<br/>Wi-Fi locks only while playing"]
+    mic["MicStreamer<br/>AudioRecord, Opus encoder,<br/>its own socket and retries"]
+    ui -->|"while on screen, switch on and connected"| mic
     ui -->|"startForegroundService(host, port, limit)"| svc
     ui -->|"stopService, Retry now, new limit"| svc
     svc -->|"state updates on main thread"| ui
@@ -558,7 +707,9 @@ flowchart TB
   service and passes on **Retry now** and limit changes. While on screen it
   shows the service's state, and redraws the countdown on each whole
   second. On Android 13+ it asks for notification permission; without it
-  the notification and its buttons are hidden.
+  the notification and its buttons are hidden. It asks for the microphone
+  permission when the Microphone switch is turned on, and runs a
+  `MicStreamer` only between `onResume` and `onPause`.
 - **`PlayerService`** is a `mediaPlayback` foreground service. Android keeps
   it running with the screen off or the app closed, and it shows an ongoing
   notification.
@@ -584,6 +735,13 @@ flowchart TB
   decoder's output format; Opus always decodes to 48 kHz. A decoder that
   fails is remembered until Disconnect, and the next connection leaves it
   out.
+- **`MicStreamer`** sends the microphone on a thread of its own. It offers
+  Opus if `CodecSupport` finds an encoder (Android 10 and later) and PCM
+  always, then records with **`AudioInput`** (`AudioRecord` on the
+  voice-call source) and encodes with **`AudioEncoder`**. It retries after
+  2 s, 4 s, 8 s and then every 10 s, and a watchdog closes a socket whose
+  writes stop moving for 5 s. An encoder that fails is left out of the next
+  connection.
 - The app needs no AndroidX or other libraries; it uses only the Android
   framework and the Kotlin standard library. It needs Android 8.0 or later
   (`minSdk` 26) and targets API 35.
@@ -615,8 +773,9 @@ directly with `adb` or a file manager without setting up a release keystore.
 │   ├── Cargo.toml
 │   └── src/
 │       ├── main.rs               CLI, Ctrl+C handling, capture loop, address listing
-│       ├── sink.rs               null-sink module, default output, monitor capture, crash recovery
+│       ├── sink.rs               null-sink module, default output, monitor capture, microphone source, crash recovery
 │       ├── net.rs                protocol, codec choice, broadcaster, per-client threads
+│       ├── mic.rs                microphone protocol, Opus decoding, playback into the source
 │       └── codec/
 │           ├── mod.rs            codec list, encoder trait, PCM, framing
 │           ├── opus.rs           Opus encoder and OpusHead
@@ -628,16 +787,18 @@ directly with `adb` or a file manager without setting up a release keystore.
         ├── main/
         │   ├── AndroidManifest.xml
         │   ├── java/dev/audiosink/
-        │   │   ├── MainActivity.kt   the IP/port screen and Retry section
+        │   │   ├── MainActivity.kt   the IP/port screen, Microphone and Retry sections
         │   │   ├── PlayerService.kt  foreground service, notification, locks, network watch
         │   │   ├── StreamPlayer.kt   connection loop, backlog, decoder fallback, backoff
         │   │   ├── Protocol.kt       hello, header parsing, packet reading
-        │   │   ├── Codec.kt          codec list, decoder probing
-        │   │   └── AudioDecoders.kt  MediaCodec decoding, AudioTrack output
+        │   │   ├── Codec.kt          codec list, decoder and encoder probing
+        │   │   ├── AudioDecoders.kt  MediaCodec decoding, AudioTrack output
+        │   │   ├── MicStreamer.kt    microphone connection loop, retries, write watchdog
+        │   │   └── AudioEncoders.kt  AudioRecord input, PCM and MediaCodec Opus encoding
         │   └── res/                  layout, strings, themes, icons
         └── test/java/dev/audiosink/
             ├── RetryDelayTest.kt     backoff schedule
-            ├── ProtocolTest.kt       wire format
+            ├── ProtocolTest.kt       wire format, microphone included
             └── CodecTest.kt          codec IDs, decoder fallback
 ```
 
@@ -645,12 +806,13 @@ directly with `adb` or a file manager without setting up a release keystore.
 
 | Side | Component | Version | Role |
 |---|---|---|---|
-| Linux | PipeWire `pipewire-pulse` or PulseAudio | system | Sound server providing `module-null-sink` |
-| Linux | [`libpulse-binding`](https://crates.io/crates/libpulse-binding), [`libpulse-simple-binding`](https://crates.io/crates/libpulse-simple-binding) | 2.30, 2.29 | Load and unload the module, set the default output, record the monitor |
-| Linux | [`opus`](https://crates.io/crates/opus) (libopus, built by `opusic-sys`) | 0.4 (libopus 1.6.1) | Opus encoder; BSD-licensed |
+| Linux | PipeWire `pipewire-pulse` or PulseAudio | system | Sound server providing `module-null-sink` and `module-remap-source` |
+| Linux | [`libpulse-binding`](https://crates.io/crates/libpulse-binding), [`libpulse-simple-binding`](https://crates.io/crates/libpulse-simple-binding) | 2.30, 2.29 | Load and unload the modules, set the default output, record the monitor, play the microphone |
+| Linux | [`opus`](https://crates.io/crates/opus) (libopus, built by `opusic-sys`) | 0.4 (libopus 1.6.1) | Opus encoder, and decoder for the microphone; BSD-licensed |
 | Linux | [`mp3lame-encoder`](https://crates.io/crates/mp3lame-encoder) (LAME, built by `mp3lame-sys`) | 0.3 | MP3 encoder; LGPL |
 | Linux | [`flacenc`](https://crates.io/crates/flacenc) | 0.5 | FLAC encoder in pure Rust; Apache-2.0 |
 | Linux | `clap`, `ctrlc`, `socket2`, `if-addrs`, `anyhow`, `env_logger` | see `Cargo.lock` | CLI, signals, socket options, address listing, errors, logging |
 | Android | Android Gradle Plugin / Kotlin / Gradle | 8.7.3 / 2.0.21 / 8.11.1 | Build |
 | Android | `MediaCodec`, `MediaCodecList` | framework | Opus, MP3 and FLAC decoding, hardware first |
 | Android | `AudioTrack`, foreground service | framework | Playback that survives screen off |
+| Android | `AudioRecord`, `MediaCodec` encoder | framework | Microphone capture, and Opus encoding on Android 10 and later |
